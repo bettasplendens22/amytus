@@ -1,0 +1,31 @@
+[package]
+name = "am-core"
+description = "Core library (crypto, protocol, transport, storage) — the security-critical surface"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+# nym-sdk is by far the largest dependency tree in the workspace.
+nym-sdk.workspace = true
+tokio.workspace = true
+
+# Crypto (PROTOCOL.md)
+chacha20poly1305.workspace = true
+getrandom.workspace = true
+hkdf.workspace = true
+ml-kem.workspace = true
+sha2.workspace = true
+vodozemac.workspace = true
+zeroize.workspace = true
+
+# Storage
+argon2.workspace = true
+redb.workspace = true
+
+[dev-dependencies]
+getrandom.workspace = true
+
+[lints]
+workspace = true

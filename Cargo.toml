@@ -1,0 +1,76 @@
+# Workspace root. Version pins are EXACT (=x.y.z) for all runtime crates:
+# supply chain is inside the threat model (THREAT_MODEL.md §7). Upgrades go
+# through a PR with `cargo audit` green — never a casual `cargo update`.
+
+[workspace]
+resolver = "3"
+members = [
+    "crates/core",
+    "crates/cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+# GPL-3.0-only (ADR D14): Slint's free edition is GPLv3; vodozemac and
+# nym-sdk are Apache-2.0 (GPL-compatible underneath).
+license = "GPL-3.0-only"
+
+[workspace.dependencies]
+am-core = { path = "crates/core" }
+
+# Transport
+nym-sdk = "=4.0.0"
+tokio = { version = "=1.53.4", features = ["rt-multi-thread", "macros", "sync", "time"] }
+
+# Crypto — the security-critical surface. Identity signatures and the
+# Double Ratchet live inside vodozemac.
+vodozemac = "=0.11.2"
+# RustCrypto ml-kem (D4b fallback, activated by ADR D9): libcrux-ml-kem is
+# blocked twice over — 0.0.10 conflicts with nym-sdk's hax-lib exact pins,
+# and 0.0.9's libcrux-sha3 dependency carries RUSTSEC-2026-0207/0208 (high).
+# hazmat: exposes encapsulate_deterministic, which we feed with fresh OS
+# randomness per call (avoids pulling rand_core just for an rng adapter).
+ml-kem = { version = "=0.3.2", features = ["hazmat", "zeroize"] }
+hkdf = "=0.13.0"
+sha2 = "=0.11.0"
+chacha20poly1305 = { version = "=0.11.0", features = ["zeroize"] }
+argon2 = "=0.5.3"
+zeroize = { version = "=1.9.0", features = ["derive"] }
+getrandom = "=0.4.3"
+
+# Storage
+redb = "=4.1.0"
+
+# Desktop GUI (D5: native rendering, no webview)
+slint = "=1.17.1"
+slint-build = "=1.17.1"
+
+# Mobile FFI
+uniffi = "=0.32.0"
+
+# Android-only mobile adapter deps: TLS platform-verifier init (nym's
+# rustls needs it on Android or every TLS connection fails) + logcat
+# logging. Versions pinned to match nym-sdk's own tree where shared.
+jni = "=0.22.4"
+rustls-platform-verifier = "=0.7.0"
+android_logger = "=0.15.1"
+log = "=0.4.33"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+
+# Argon2id at production cost (64 MiB, 3 passes) is painfully slow when
+# unoptimized, and the test suite opens dozens of stores. Optimize just the
+# KDF in dev/test builds; release builds are unaffected.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3

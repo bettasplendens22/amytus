@@ -1,0 +1,4 @@
+# Pinned toolchain: reproducible builds are part of the threat model (D1=c).
+[toolchain]
+channel = "1.95.0"
+components = ["clippy", "rustfmt"]

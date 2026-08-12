@@ -1,0 +1,32 @@
+# Build (root workspace and any detached crate like fuzz/)
+target/
+
+# Secrets and local environment — .env NEVER gets committed
+.env
+.env.*
+!.env.example
+
+# Local screenshots / device captures dropped into the repo root
+/*.jpg
+/*.png
+
+# Fuzzing artifacts (corpora are regenerated; crashes triaged locally)
+fuzz/artifacts/
+fuzz/corpus/
+fuzz/coverage/
+
+# IDE / OS noise
+.idea/
+.vscode/
+*.swp
+Thumbs.db
+.DS_Store
+
+# Android build outputs and generated artifacts (build-rust script
+# regenerates the bindings and native libs)
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/app/src/main/jniLibs/
+android/app/src/main/java/uniffi/
