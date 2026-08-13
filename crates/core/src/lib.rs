@@ -18,4 +18,7 @@
 // inheritance — shows up in review.
 #![forbid(unsafe_code)]
 
+pub mod crypto;
+pub mod protocol;
+pub mod storage;
 pub mod transport;
