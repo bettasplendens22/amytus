@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "0 6 * * 1" # weekly deep pass (audit + fuzz)
+  workflow_dispatch: {}
+
+# Superseded runs are cancelled automatically — pushes in quick
+# succession only pay for the latest one.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: fmt + clippy + tests
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free runner disk space
+        # The nym workspace builds ~750 crates; the runner's ~14 GB of free
+        # space runs out at the rust-cache save step ("No space left on
+        # device") even when every real step passed. Dropping unused
+        # preinstalled toolchains frees ~40 GB.
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          df -h /
+      - name: Install Slint build dependencies
+        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libfreetype6-dev libxkbcommon-dev
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.95.0
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      # Every test in the workspace lives in am-core. Building the full
+      # workspace test profile (gui + cli + bindgen debug links on top of
+      # the restored cache) exceeds the runner's ~14 GB disk — clippy above
+      # already type-checks every crate and target without linking.
+      - run: cargo test -p am-core
+
+  # cargo audit moved to audit.yml: it now also gates pushes/PRs
+  # that touch dependency files, besides the weekly pass.
+
+  fuzz:
+    name: fuzz smoke (nightly libFuzzer)
+    # Weekly + manual only: the expensive job of the three.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    env:
+      # Overrides the rust-toolchain.toml pin: cargo-fuzz needs nightly.
+      RUSTUP_TOOLCHAIN: nightly
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      # Explicit --target: the prebuilt cargo-fuzz binary defaults to its own
+      # (musl) build triple, and sanitizers reject statically linked libc.
+      - run: cargo fuzz run bundle_parse --target x86_64-unknown-linux-gnu -- -max_total_time=30
+      - run: cargo fuzz run envelope_unpad --target x86_64-unknown-linux-gnu -- -max_total_time=30
+      - run: cargo fuzz run init_record --target x86_64-unknown-linux-gnu -- -max_total_time=30

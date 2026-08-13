@@ -1,0 +1,33 @@
+name: cargo audit
+
+# Dependency changes must not merge ahead of the advisory check.
+# Triggers are narrow — dep-file pushes/PRs plus the weekly deep pass — so
+# runs stay rare and cheap (project rule: upgrades land audit-green).
+on:
+  push:
+    branches: [main]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".cargo/audit.toml"
+      - "fuzz/Cargo.lock"
+  pull_request:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".cargo/audit.toml"
+      - "fuzz/Cargo.lock"
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch: {}
+
+jobs:
+  audit:
+    name: cargo audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - run: cargo audit
