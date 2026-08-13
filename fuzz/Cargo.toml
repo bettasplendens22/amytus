@@ -1,0 +1,38 @@
+# Fuzzing crate (cargo-fuzz layout). Deliberately detached from the main
+# workspace: dev/CI only, never a runtime dependency surface.
+
+[package]
+name = "am-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+am-core = { path = "../crates/core" }
+
+[[bin]]
+name = "bundle_parse"
+path = "fuzz_targets/bundle_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "init_record"
+path = "fuzz_targets/init_record.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "envelope_unpad"
+path = "fuzz_targets/envelope_unpad.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
