@@ -19,6 +19,7 @@
 #![forbid(unsafe_code)]
 
 pub mod crypto;
+pub mod messenger;
 pub mod protocol;
 pub mod storage;
 pub mod transport;

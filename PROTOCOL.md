@@ -1,0 +1,189 @@
+# PROTOCOL.md — Olm Sessions with a Post-Quantum Outer Layer
+
+> **Status: draft v1, not independently reviewed.** The Double Ratchet is provided
+> intact by `vodozemac` (audited, Least Authority); our custom surface is
+> limited to the contact bundle, the ML-KEM outer layer, and the wire format.
+> Nothing here claims perfect security; THREAT_MODEL.md governs scope.
+
+## 1. Primitives
+
+| Role | Primitive | Crate |
+|---|---|---|
+| Double Ratchet + X3DH (3DH) | Olm | `vodozemac` (unmodified) |
+| Post-quantum KEM | ML-KEM-768 (FIPS 203) | `ml-kem` (RustCrypto; ADR D9) |
+| Outer-layer KDF | HKDF-SHA-256 | `hkdf` + `sha2` |
+| Outer-layer AEAD | XChaCha20-Poly1305 | `chacha20poly1305` |
+| Bundle signatures | Ed25519 | `vodozemac` account key |
+
+All HKDF invocations use domain-separated `info` labels prefixed `am-v1/`.
+A protocol version bump changes the prefix, hard-failing cross-version
+derivation. The wire carries no version bytes; the version travels in the
+out-of-band bundle only.
+
+## 2. Contact bundle (text, out-of-band)
+
+Generated from a `vodozemac` `Account` plus one ML-KEM keypair:
+
+- `IK_ed` — Ed25519 identity key (vodozemac account).
+- `IK_curve` — Curve25519 identity key (vodozemac account).
+- `FK` — Olm **fallback key** (reusable one-time key). A fallback key, not a
+  one-time key, so a reused or widely shared card cannot be exhausted or
+  race two initiators. Declared tradeoff: reuse until rotation, per Matrix practice.
+- `PQK` — ML-KEM-768 encapsulation key (1184 B), **signed by `IK_ed`**.
+- Bundle format version byte (out-of-band only, never on the wire).
+
+Total ≈ 1.4 KiB, shared as base64 text (too dense for a usable QR code).
+Safety numbers are derived from both parties' `IK_ed ‖ IK_curve` (§5b) and
+verified out-of-band by the users.
+
+## 3. Session establishment (hybrid)
+
+Initiator A, holding B's bundle:
+
+1. Verify `sig(PQK_B)` under `IK_ed_B`; abort on failure.
+2. Create the Olm outbound session:
+   `session = account.create_outbound_session(config, IK_curve_B, FK_B)`
+   (vodozemac performs its 3DH internally; we do not touch it).
+3. Encapsulate: `(kem_ct, SS) = ML-KEM-768.Encaps(PQK_B)`.
+4. Derive the **init key**, bound to the responder only (A's identity is not
+   yet known to B at open time — it travels inside the sealed payload):
+   `K_init = HKDF(salt = IK_curve_B, ikm = SS, info = "am-v1/pq-init")`
+   Binding to B alone is sufficient here: only B can decapsulate `kem_ct`,
+   so the record is already cryptographically addressed.
+5. After the init record is opened and A's identity is known (from the Olm
+   PreKey message), both sides derive the directional session keys, bound
+   to both identities:
+   `K_a2b = HKDF(salt = IK_curve_A ‖ IK_curve_B, ikm = SS, info = "am-v1/pq-outer/a2b")`
+   `K_b2a = HKDF(salt = IK_curve_A ‖ IK_curve_B, ikm = SS, info = "am-v1/pq-outer/b2a")`
+   Identity binding makes a captured `kem_ct` useless in any other pairing
+   (mix-and-match rejection is a mandatory negative test).
+6. Zeroize `SS` after both derivations. `kem_ct` travels in the init record;
+   B decapsulates with its ML-KEM decapsulation key and derives the same keys.
+
+**Guarantee (honest scope):** every record is wrapped in the outer AEAD, so a
+quantum adversary who breaks all X25519 terms of Olm's 3DH and DH ratchet
+still faces ML-KEM-768 on the recorded traffic. PQ protection covers the
+session establishment (PQXDH-class, same scope THREAT_MODEL.md §3 declares);
+the outer keys are static per session in v1 — no PQ ratcheting. Classical
+FS/PCS come from Olm's Double Ratchet, untouched beneath the outer layer.
+
+## 4. Message flow
+
+- Outbound: `plaintext → session.encrypt() → Olm message (PreKey | Normal)
+  → outer AEAD (K_dir, fresh random 24-byte nonce) → fixed-size record`.
+- Inbound: reverse; Olm handles ratchet advance, out-of-order and skipped
+  keys internally (vodozemac defaults).
+- Olm PreKey messages already carry A's identity key inside Olm's envelope;
+  our outer layer adds no identity metadata of its own.
+
+## 5. Wire format (fixed-size records)
+
+- **Every record is exactly 2048 bytes.** Ciphertext length is metadata;
+  padding lives inside the AEAD plaintext as `payload_len (2) ‖ payload ‖
+  zeros`, indistinguishable on the wire.
+- **Init record**: `kem_ct (1088) ‖ nonce (24) ‖ AEAD_{K_init}(Olm PreKey message)`.
+- **Session record**: `nonce (24) ‖ outer-AEAD(Olm message)`.
+- **No cleartext type bytes, no key IDs, no version fields.** Receivers
+  dispatch by trial processing: try known-session outer keys at the session-
+  record layout first; on failure, parse as init record. Bounded cost in a
+  1:1 messenger; the wire stays metadata-free.
+- The wire parser and the init-record parser are the two mandatory
+  `cargo-fuzz` targets.
+- **Inner app-message kinds** (first plaintext byte INSIDE the sealed
+  record — never on the wire). Registry:
+
+  | Kind | Name | Payload | Notes |
+  |---|---|---|---|
+  | 0 | TEXT | utf8 | id-less text; decoded, never sent |
+  | 1 | INTRO | addr_len(2) ‖ addr ‖ ed25519(32) ‖ utf8 | first message; carries no msg id |
+  | 2 | ADDRESS | utf8 address | D10 announcement |
+  | 3 | ACK | count(1) ‖ msg_id(8)… | delivery confirmations |
+  | 4 | TEXT_V2 | msg_id(8) ‖ utf8 | ack-able text |
+  | 5–7 | *reserved* | — | not assigned; dropped under the unknown-kind rule |
+  | 8 | TTL_UPDATE | seconds(4) | disappearing-messages TTL for the conversation (0 = off); applies to messages sent afterwards; peer-side deletion is BEST-EFFORT by declared design |
+
+  **Unknown kinds are dropped silently** — a mandatory forward-compat rule
+  so mixed-version chats degrade instead of erroring. Message ids are 8
+  random bytes per message. The FIRST message travels inside the intro
+  (no id field, for INTRO compatibility): both sides derive its ack id as
+  `SHA-256("am-v1/first-msg" ‖ olm_session_id)[..8]`. Acks are sent
+  immediately per received TEXT_V2 (unbatched in v1) and are idempotent;
+  id-less TEXT is never acked.
+- **Retransmission.** The mixnet does not guarantee
+  delivery, so every own message is re-sent until its ack arrives: after
+  20 s, 1 min, 3 min, 10 min and 30 min, then reported as failed. A text
+  is sealed afresh on each retry (a new ratchet message, a new record), so
+  retries are not linkable on the wire by content. Receivers keep the ids
+  they have seen and acknowledge a duplicate again without showing it
+  twice.
+  The FIRST message is special: it travels inside the init record, and a
+  lost init leaves the responder without a session, unable to open
+  anything that follows. The initiator therefore keeps the init record
+  and re-sends it verbatim until the session is *confirmed* — any record
+  of the responder's that opens on it proves the responder processed the
+  init, which also marks the first message delivered. A duplicate init is
+  still dropped by the replay guard (§6.3); only when it matches the
+  responder's LIVE session does the responder repeat the first-message
+  ack, at most 6 times per session, so a replayed record cannot be used
+  as an unlimited trigger. Retries are extra records at predictable
+  delays — an observable timing pattern, declared in THREAT_MODEL §5.
+- **Simultaneous first contact.** If both parties hold
+  each other's card and send a first message at the same moment, each
+  initiates its own session. Tie-break: the session initiated by the
+  party with the lexicographically SMALLER Curve25519 identity wins. A
+  party that receives an init from a known contact while its own init is
+  still unconfirmed compares the two identities: the winner keeps its
+  session and drops the incoming init (and the text inside it); the loser
+  adopts the winner's session and retransmits its own first text there as
+  an ordinary TEXT_V2. Both sides reach the same verdict without any
+  extra message.
+- **Text only, by design.** The protocol carries text and nothing else.
+  Accepting files would put peer-supplied bytes in front of image and
+  audio decoders, and a multi-record transfer is an observable volume
+  pattern. Every conversation is a stream of single, independent records.
+- **Payload budgets (facade-enforced).** The record size caps the
+  inner plaintext: ≈2004 B for session records, ≈916 B for the init record
+  (its inner budget additionally carries Olm PreKey framing plus the slim
+  intro — reply address + Ed25519 identity). The facade therefore enforces
+  explicit text limits with a clear error: 1600 bytes per message, 400 bytes
+  for the FIRST message to a contact. No segmentation in v1 (declared);
+  oversize input is rejected before sealing, never silently dropped.
+
+## 5b. Safety numbers
+
+60 decimal digits in 12 groups of 5, identical on both ends:
+`digest = SHA-256("am-v1/safety-curve" ‖ sort(Ed_A ‖ Curve_A, Ed_B ‖ Curve_B))`,
+then group *i* = `u32_be(SHA-256(digest ‖ i)[0..4]) mod 100000` for
+i in 0..12.
+
+Both identity keys are bound, and the Curve25519 key is the load-bearing
+one. For an intro-side contact the peer's Ed25519 key is only a *claim*
+carried inside the INTRO; the Curve25519 key is the one Olm's 3DH
+authenticates. A number derived from the Ed25519 keys alone would let
+anyone holding B's card open a session to B while claiming A's public Ed
+key, and A and B would then compare *equal* digits. With Curve25519
+bound, that yields mismatching digits instead. On the card side the
+bundle signature binds Curve25519 and the ML-KEM key under Ed, so a
+matching number also authenticates the PQ key. The user-set verified flag
+resets whenever a re-handshake carries a different Ed identity.
+
+## 6. Verification plan
+
+1. **Olm correctness**: vodozemac's own audited test suite (upstream);
+   integration tests exercise session round trips through our stack.
+2. **Outer layer**: known-answer tests for the HKDF derivations; ML-KEM-768
+   correctness via the `ml-kem` crate's upstream Wycheproof vectors
+   (FIPS 203); mix-and-match rejection (wrong identity binding must fail);
+   directional-key isolation.
+3. **Property tests**: FS preserved through the wrap (compromise of current
+   Olm state ⇏ decrypt of prior records); out-of-order delivery; replayed
+   init records must not create duplicate sessions.
+4. **Fuzzing**: wire parser + init-record parser — no panics/OOM on
+   arbitrary input, in CI.
+5. **Zeroization** (enforced by code review; there is no automated check):
+   `SS` is held in `Zeroizing` so every return path wipes it; outer keys,
+   the ML-KEM seed and the store key are `ZeroizeOnDrop` wrappers; pickle
+   subkeys, seeds-in-transit, session-export blobs and the passphrase are
+   wiped after use; ml-kem's `zeroize` feature is enabled. Enforcement is
+   code review, and OS paging can still copy secrets out of the process —
+   see THREAT_MODEL §4 (endpoint out of scope).
