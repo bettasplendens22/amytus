@@ -1,0 +1,25 @@
+[package]
+name = "am-gui"
+description = "Desktop client — Slint native rendering, no webview (D5)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+am-core.workspace = true
+slint.workspace = true
+
+[build-dependencies]
+slint-build.workspace = true
+
+# Not workspace lints: Slint's GENERATED item-tree vtables carry scoped
+# allow(unsafe_code), which a workspace-level forbid cannot be overruled by.
+# The GUI downgrades to deny (generated allows apply; handwritten unsafe is
+# still rejected). The security-critical surface is am-core — forbid, no exceptions.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "allow"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
