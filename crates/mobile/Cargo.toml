@@ -1,0 +1,30 @@
+[package]
+name = "am-mobile"
+description = "UniFFI adapter over the Messenger facade — the mobile bindings surface"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "staticlib", "lib"]
+
+[dependencies]
+am-core.workspace = true
+uniffi.workspace = true
+log.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+android_logger.workspace = true
+jni.workspace = true
+# Same version as nym-sdk's tree so the verifier singleton is shared.
+rustls-platform-verifier.workspace = true
+
+# Not workspace lints: UniFFI's generated scaffolding contains unsafe FFI
+# glue by nature — that is this crate's entire job. Handwritten code here
+# stays a thin forwarding layer; the security-critical surface is am-core (forbid).
+[lints.rust]
+missing_docs = "allow"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }

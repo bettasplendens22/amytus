@@ -8,6 +8,8 @@ members = [
     "crates/core",
     "crates/cli",
     "crates/gui",
+    "crates/mobile",
+    "crates/uniffi-bindgen",
 ]
 
 [workspace.package]

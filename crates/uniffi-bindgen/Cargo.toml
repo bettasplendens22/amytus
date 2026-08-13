@@ -1,0 +1,16 @@
+[package]
+name = "uniffi-bindgen"
+description = "Bindings generator entry point (dev tool, not shipped)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+uniffi = { workspace = true, features = ["cli"] }
+
+[lints.rust]
+missing_docs = "allow"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
