@@ -1,0 +1,271 @@
+name: Release builds
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      only:
+        description: "Which targets to build"
+        type: choice
+        options: [all, android]
+        default: all
+      attach_tag:
+        description: "Existing release tag to attach the artifacts to (optional, e.g. v0.1.0)"
+        type: string
+        default: ""
+
+env:
+  CARGO_TERM_COLOR: always
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: build (linux-x86_64)
+    # Skipped on android-only manual dispatches.
+    if: github.event_name == 'push' || inputs.only != 'android'
+    runs-on: ubuntu-latest
+    # Built inside an OLD distro on purpose: a glibc binary runs only on
+    # systems with that glibc or newer. ubuntu-latest (26.04) ships glibc
+    # 2.43, which Debian 13 (2.41) and every older distro reject at launch.
+    # ubuntu:22.04 = glibc 2.35 -> runs on Debian 12+, Ubuntu 22.04+,
+    # Fedora 36+ and friends.
+    container: ubuntu:22.04
+    timeout-minutes: 90
+    steps:
+      - name: Install build dependencies (in the container)
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl git build-essential pkg-config cmake perl \
+            libfontconfig1-dev libfreetype6-dev libxkbcommon-dev
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.95.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-x86_64-glibc2.35
+      - name: Build release binaries
+        run: cargo build --release -p am-gui
+      - name: Stage artifacts
+        run: |
+          mkdir -p dist
+          cp target/release/am-gui dist/am-gui-linux-x86_64
+          # Highest glibc symbol version the binary needs (must be <= 2.35).
+          objdump -T dist/am-gui-linux-x86_64 | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: am-linux-x86_64
+          path: dist/*
+          if-no-files-found: error
+
+  build:
+    name: build (${{ matrix.platform }})
+    # Skipped on android-only manual dispatches.
+    if: github.event_name == 'push' || inputs.only != 'android'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Windows is CROSS-COMPILED from Linux (mingw-w64, GNU target).
+          # Native windows-latest builds broke with nym-sdk 4.0: its
+          # storage crates' build.rs hand sqlx a `sqlite://C:\...` URL,
+          # which sqlx 0.9's compile-time `query!` macros reject ("invalid
+          # port number"). On a Linux host the build scripts see Linux
+          # paths, so the same crates compile cleanly.
+          - os: ubuntu-latest
+            platform: windows-x86_64
+            ext: ".exe"
+            target: x86_64-pc-windows-gnu
+          # macOS jobs bill at a 10x minute multiplier on private repos and
+          # nobody is testing macOS builds right now — re-enable these two
+          # entries for real releases (or once the repo is public/free).
+          # - os: macos-latest
+          #   platform: macos-aarch64
+          #   ext: ""
+          # - os: macos-latest
+          #   platform: macos-x86_64
+          #   ext: ""
+          #   target: x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install mingw-w64 cross toolchain (Windows target)
+        if: matrix.target == 'x86_64-pc-windows-gnu'
+        run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.95.0
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.platform }}
+      - name: Build release binaries
+        shell: bash
+        env:
+          # Only read when building for the GNU Windows target.
+          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
+          CC_x86_64_pc_windows_gnu: x86_64-w64-mingw32-gcc
+          CXX_x86_64_pc_windows_gnu: x86_64-w64-mingw32-g++
+          AR_x86_64_pc_windows_gnu: x86_64-w64-mingw32-ar
+        run: |
+          if [ -n "${{ matrix.target }}" ]; then
+            cargo build --release -p am-gui --target "${{ matrix.target }}"
+          else
+            cargo build --release -p am-gui
+          fi
+      - name: Stage artifacts
+        shell: bash
+        run: |
+          mkdir -p dist
+          BIN="target/release"
+          if [ -n "${{ matrix.target }}" ]; then BIN="target/${{ matrix.target }}/release"; fi
+          cp "$BIN/am-gui${{ matrix.ext }}" "dist/am-gui-${{ matrix.platform }}${{ matrix.ext }}"
+      - name: List DLL imports (Windows cross build)
+        # Informational: a mingw build that needs libgcc/libwinpthread DLLs
+        # at run time would show them here instead of failing on a user's PC.
+        if: matrix.target == 'x86_64-pc-windows-gnu'
+        run: |
+          for f in dist/*.exe; do
+            echo "== $f"
+            x86_64-w64-mingw32-objdump -p "$f" | grep "DLL Name" || true
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: am-${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+
+  android:
+    name: build (android-arm64 apk)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    # Experimental: never hold the desktop release hostage while this job
+    # stabilizes. Remove once proven green on a few tags.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.95.0
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+      - name: Build Rust core + Kotlin bindings
+        # ANDROID_NDK_* are machine env vars on the runner image — they are
+        # only visible at RUNTIME in the shell, never via ${{ env }} (which
+        # would pass an empty string and override cargo-ndk's detection).
+        run: |
+          export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_ROOT:-}}"
+          bash android/build-rust.sh
+      - name: Build APK (signed release when a keystore secret exists)
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          AM_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          AM_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          AM_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/am-release.keystore"
+            export AM_ANDROID_KEYSTORE_FILE="$RUNNER_TEMP/am-release.keystore"
+            gradle -p android assembleRelease
+          else
+            echo "::warning::No ANDROID_KEYSTORE_B64 secret — publishing a DEBUG apk (debuggable, debug-keystore signed)"
+            gradle -p android assembleDebug
+          fi
+      - name: Stage APK
+        run: |
+          mkdir -p dist
+          if [ -f android/app/build/outputs/apk/release/app-release.apk ]; then
+            cp android/app/build/outputs/apk/release/app-release.apk dist/amytus-android-arm64.apk
+          else
+            cp android/app/build/outputs/apk/debug/app-debug.apk dist/amytus-android-arm64-debug.apk
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: am-android
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: publish release
+    needs: [linux, build, android]
+    # Publish whatever DID build: one failing platform must not throw away
+    # the minutes spent on the others. The notes list what is missing.
+    # Skipped only when the run was cancelled.
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Check artifacts and write release notes
+        run: |
+          mkdir -p dist
+          if [ -z "$(ls -A dist)" ]; then
+            echo "::error::No build produced any artifact — nothing to publish"
+            exit 1
+          fi
+          cat > notes.md <<'NOTES'
+          Pre-audit development build. Unsigned binaries — signing and
+          reproducible builds are future work (see SECURITY.md).
+          Verify downloads against SHA256SUMS.txt.
+
+          Windows: cross-compiled from Linux (mingw-w64). SmartScreen will
+          warn on first run.
+          Linux: needs glibc 2.35 or newer (Debian 12+, Ubuntu 22.04+) and
+          X11 or Wayland.
+          NOTES
+          missing=""
+          ls dist/am-gui-linux-x86_64 >/dev/null 2>&1 || missing="$missing Linux"
+          ls dist/am-gui-windows-x86_64.exe >/dev/null 2>&1 || missing="$missing Windows"
+          ls dist/amytus-android-arm64*.apk >/dev/null 2>&1 || missing="$missing Android"
+          if [ -n "$missing" ]; then
+            printf '\n**Not in this release (build failed):**%s\n' "$missing" >> notes.md
+            echo "::warning::Publishing without:$missing"
+          fi
+      - name: Generate checksums
+        run: cd dist && sha256sum * > SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          # softprops updates the release matching the pushed tag.
+          body_path: notes.md
+
+  # Manual android-only rebuilds: attach the fresh APK to an existing
+  # release without re-building the desktop targets.
+  attach-android:
+    name: attach APK to existing release
+    needs: android
+    if: github.event_name == 'workflow_dispatch' && inputs.attach_tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: am-android
+          path: dist
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.attach_tag }}
+          files: dist/*
