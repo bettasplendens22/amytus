@@ -178,10 +178,9 @@ dialog.
 - **Measuring cover traffic.** The client inherits nym-sdk's defaults; the
   actual real-to-cover ratio has not been measured here.
 
-- **Battery-saver mode on Android**: background delivery now holds a wake
+- **Battery-saver mode on Android**: background delivery holds a wake
   lock for the whole session (see THREAT_MODEL §6). An opt-in mode that
-  trades cover traffic for battery, and a prompt for the battery-
-  optimization exemption, are still missing.
+  trades cover traffic for battery is still missing.
 - **In-place re-keying of the store** so existing stores can move to the
   current Argon2id cost without a reset.
 - **Small experimental groups** via pairwise fan-out over existing 1:1

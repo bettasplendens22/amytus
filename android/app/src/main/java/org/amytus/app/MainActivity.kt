@@ -42,10 +42,20 @@ class MainActivity : ComponentActivity() {
         super.onStart()
         Notifications.appVisible = true
         Notifications.clearMessages(this)
+        viewModel.onForeground()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // The user may be coming back from a system settings screen.
+        viewModel.onResume()
     }
 
     override fun onStop() {
         Notifications.appVisible = false
+        // A rotation is not "leaving the app": it must not start the
+        // app-lock grace period.
+        if (!isChangingConfigurations) viewModel.onBackground()
         super.onStop()
     }
 }

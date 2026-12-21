@@ -20,6 +20,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -41,14 +42,16 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
-private val Violet = Color(0xFF8B5CF6)
-private val Bg = Color(0xFF0E1116)
-private val Panel = Color(0xFF161B22)
+internal val Violet = Color(0xFF8B5CF6)
+internal val Bg = Color(0xFF0E1116)
+internal val Panel = Color(0xFF161B22)
+internal val Warn = Color(0xFFE0655A)
 
 @Composable
 fun App(viewModel: MessengerViewModel, storageDir: String) {
@@ -60,12 +63,16 @@ fun App(viewModel: MessengerViewModel, storageDir: String) {
             // above the keyboard (with adjustResize in the manifest) instead
             // of panning the whole screen — the top bar stays visible.
             Box(Modifier.fillMaxSize().safeDrawingPadding()) {
-                when (state.phase) {
-                    Phase.LOCKED -> LockedScreen(state, viewModel, storageDir)
-                    Phase.CONNECTING -> ConnectingScreen(state)
-                    Phase.READY ->
-                        if (state.selected == null) HomeScreen(state, viewModel)
-                        else ChatScreen(state, viewModel)
+                when {
+                    state.phase == Phase.LOCKED -> LockedScreen(state, viewModel, storageDir)
+                    // A running session that sat in the background for
+                    // longer than the grace period stays covered until
+                    // the PIN is entered.
+                    state.appLocked -> PinLockScreen(state, viewModel)
+                    state.phase == Phase.CONNECTING -> ConnectingScreen(state)
+                    state.settingsOpen -> SettingsScreen(state, viewModel)
+                    state.selected == null -> HomeScreen(state, viewModel)
+                    else -> ChatScreen(state, viewModel)
                 }
             }
         }
@@ -76,6 +83,9 @@ fun App(viewModel: MessengerViewModel, storageDir: String) {
 private fun LockedScreen(state: UiState, viewModel: MessengerViewModel, storageDir: String) {
     var passphrase by remember { mutableStateOf("") }
     var confirmReset by remember { mutableStateOf(false) }
+    var saveForBiometrics by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+    val biometricsAvailable = remember(state.resumeCount) { BiometricUnlock.isAvailable(context) }
 
     Column(
         modifier = Modifier.fillMaxSize().padding(24.dp),
@@ -92,11 +102,86 @@ private fun LockedScreen(state: UiState, viewModel: MessengerViewModel, storageD
             visualTransformation = PasswordVisualTransformation(),
             singleLine = true,
         )
-        Spacer(Modifier.height(12.dp))
+        if (biometricsAvailable && !state.biometricEnrolled) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(
+                    checked = saveForBiometrics,
+                    onCheckedChange = { saveForBiometrics = it },
+                )
+                Text("Unlock with biometrics next time", color = Color.Gray, fontSize = 12.sp)
+            }
+        } else {
+            Spacer(Modifier.height(12.dp))
+        }
         Button(onClick = {
             confirmReset = false
-            viewModel.unlock(storageDir, passphrase)
+            val wantsBiometrics =
+                saveForBiometrics && biometricsAvailable && !state.biometricEnrolled
+            if (wantsBiometrics && passphrase.isNotEmpty()) {
+                // Seal the passphrase first; the view model keeps the
+                // sealed copy only if this passphrase really opens the
+                // store.
+                val typed = passphrase
+                val cipher = BiometricUnlock.sealingCipher(context)
+                if (cipher == null) {
+                    // No usable biometric after all: open normally.
+                    saveForBiometrics = false
+                    viewModel.unlock(storageDir, typed)
+                } else {
+                    BiometricUnlock.prompt(
+                        context = context,
+                        title = "Enable biometric unlock",
+                        subtitle = "The passphrase is kept encrypted on this device",
+                        cipher = cipher,
+                        onSuccess = { authorized ->
+                            val sealed = BiometricUnlock.seal(authorized, typed)
+                            viewModel.unlock(storageDir, typed, sealed)
+                            if (sealed == null) {
+                                viewModel.note("could not save the passphrase for biometric unlock")
+                            }
+                        },
+                        onFailure = { reason -> viewModel.note(reason) },
+                    )
+                }
+            } else {
+                viewModel.unlock(storageDir, passphrase)
+            }
         }) { Text("Unlock") }
+        if (state.biometricEnrolled) {
+            Spacer(Modifier.height(8.dp))
+            OutlinedButton(onClick = {
+                confirmReset = false
+                val cipher = BiometricUnlock.openingCipher(context)
+                if (cipher == null) {
+                    // The key is gone (for example a new fingerprint was
+                    // enrolled): fall back to the passphrase.
+                    viewModel.refreshBiometrics()
+                    viewModel.note(
+                        if (BiometricUnlock.isEnrolled(context)) {
+                            "biometric unlock is unavailable right now — enter the passphrase"
+                        } else {
+                            "biometric unlock was reset — enter the passphrase"
+                        },
+                    )
+                } else {
+                    BiometricUnlock.prompt(
+                        context = context,
+                        title = "Unlock amytus",
+                        subtitle = "Confirm to open the encrypted store",
+                        cipher = cipher,
+                        onSuccess = { authorized ->
+                            val stored = BiometricUnlock.open(context, authorized)
+                            if (stored == null) {
+                                viewModel.note("could not read the saved passphrase")
+                            } else {
+                                viewModel.unlock(storageDir, stored)
+                            }
+                        },
+                        onFailure = { reason -> viewModel.note(reason) },
+                    )
+                }
+            }) { Text("Unlock with biometrics") }
+        }
         Spacer(Modifier.height(8.dp))
         TextButton(onClick = {
             if (confirmReset) {
@@ -139,6 +224,9 @@ private fun HomeScreen(state: UiState, viewModel: MessengerViewModel) {
     var pastedCard by remember { mutableStateOf("") }
     var showAdd by remember { mutableStateOf(false) }
     val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
+    // Re-read on every resume: the user may be back from the system dialog.
+    val batteryExempt = remember(state.resumeCount) { DeviceChecks.batteryExempt(context) }
 
     Scaffold(containerColor = Bg) { padding ->
         LazyColumn(
@@ -146,8 +234,40 @@ private fun HomeScreen(state: UiState, viewModel: MessengerViewModel) {
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             item {
-                Text("amytus", color = Violet, fontSize = 24.sp)
-                Text("● connected", color = Color(0xFF34D399), fontSize = 12.sp)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("amytus", color = Violet, fontSize = 24.sp)
+                        Text("● connected", color = Color(0xFF34D399), fontSize = 12.sp)
+                    }
+                    TextButton(onClick = { viewModel.openSettings() }) { Text("⚙", fontSize = 20.sp) }
+                }
+            }
+            if (!batteryExempt && !state.batteryPromptDismissed) {
+                item {
+                    Card {
+                        Column(Modifier.padding(12.dp)) {
+                            Text("Keep receiving while the phone is idle")
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                "Android pauses this app's network access after a long " +
+                                    "idle period, so messages wait until the phone wakes " +
+                                    "up. Exempting the app from battery optimization " +
+                                    "avoids that, at some cost in battery life.",
+                                color = Color.Gray,
+                                fontSize = 11.sp,
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(onClick = {
+                                    DeviceChecks.requestBatteryExemption(context)
+                                }) { Text("Allow") }
+                                TextButton(onClick = { viewModel.dismissBatteryPrompt() }) {
+                                    Text("Not now")
+                                }
+                            }
+                        }
+                    }
+                }
             }
             item {
                 Card {

@@ -2,7 +2,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <!-- Text-only messenger: no camera, microphone, storage, contacts or
-         location access. Beyond INTERNET, everything below exists for ONE
+         location access. Beyond INTERNET, the first block exists for ONE
          feature: receiving messages while the app is in the background
          (foreground service + wake lock + a local notification). No push
          service is involved. -->
@@ -11,6 +11,13 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Lets the app show the system dialog that exempts it from battery
+         optimization, so the connection survives long idle periods. The
+         user decides; nothing changes until they accept. -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <!-- Optional biometric unlock (system prompt; the app never sees
+         biometric data). -->
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
 
     <application
         android:label="amytus"

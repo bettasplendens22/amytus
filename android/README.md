@@ -35,10 +35,30 @@ Then, from this directory:
 - No camera or microphone access: contact cards are copied and pasted as
   text.
 - Permissions: `INTERNET`, plus what background delivery needs —
-  `FOREGROUND_SERVICE` (+ `_SPECIAL_USE`), `WAKE_LOCK` and
-  `POST_NOTIFICATIONS`. A foreground service keeps the mixnet connection
-  open while the app is in the background and posts a generic local
-  notification on new messages; no push service is involved. Cost: battery
-  (the wake lock keeps the CPU awake). In deep Doze, delivery waits for
-  the OS maintenance windows unless the app is exempted from battery
-  optimization. Swiping the app away closes the session.
+  `FOREGROUND_SERVICE` (+ `_SPECIAL_USE`), `WAKE_LOCK`,
+  `POST_NOTIFICATIONS` and `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` — and
+  `USE_BIOMETRIC` for the optional biometric unlock. A foreground service
+  keeps the mixnet connection open while the app is in the background and
+  posts a generic local notification on new messages; no push service is
+  involved. Cost: battery (the wake lock keeps the CPU awake). In deep
+  Doze, delivery waits for the OS maintenance windows unless the app is
+  exempted from battery optimization; the home screen offers that
+  exemption once. Swiping the app away closes the session.
+- Settings (the gear on the home screen):
+  - **Background delivery** — a checklist of the device settings that
+    decide whether messages arrive and are announced (notification
+    permission, the "Messages" category, battery optimization, Data Saver,
+    the service itself), each with a shortcut to the matching system
+    screen, plus a test notification.
+  - **App lock** — an optional 4–8 digit PIN that covers a running session
+    after the app has been in the background for a grace period
+    (immediately, 30 s or 5 min). A screen lock, not encryption; wrong
+    attempts are delayed. Forgotten PIN: close the app, open it with the
+    passphrase, remove the PIN.
+  - **Biometric unlock** — optional; opens the app with the phone's
+    biometric check instead of the passphrase. Enabled from the passphrase
+    screen. See [`THREAT_MODEL.md`](../THREAT_MODEL.md) §6 for what it
+    trades away.
+- The app lock and biometric unlock use platform APIs only
+  (`android.security.keystore`, `android.hardware.biometrics`); no
+  library was added for them.

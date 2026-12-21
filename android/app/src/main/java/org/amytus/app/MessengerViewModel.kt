@@ -1,6 +1,7 @@
 package org.amytus.app
 
 import android.app.Application
+import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import java.io.File
 import kotlin.concurrent.thread
@@ -52,6 +53,17 @@ data class UiState(
     val showSafety: Boolean = false,
     /** Message ids whose send FAILED — rendered ✗. */
     val failedIds: Set<String> = emptySet(),
+    val settingsOpen: Boolean = false,
+    /** The PIN screen covers a running session (see [AppLock]). */
+    val appLocked: Boolean = false,
+    val lockNotice: String = "",
+    val pinEnabled: Boolean = false,
+    val graceSeconds: Int = 0,
+    /** A sealed passphrase is stored on this device (see [BiometricUnlock]). */
+    val biometricEnrolled: Boolean = false,
+    val batteryPromptDismissed: Boolean = false,
+    /** Bumped on every activity resume so device-setting reads refresh. */
+    val resumeCount: Int = 0,
 )
 
 /**
@@ -61,12 +73,34 @@ data class UiState(
  */
 class MessengerViewModel(application: Application) :
     AndroidViewModel(application), MobileEvents {
-    private val _state = MutableStateFlow(UiState())
+    private val _state = MutableStateFlow(
+        UiState(
+            pinEnabled = AppLock.isEnabled(application),
+            graceSeconds = AppLock.graceSeconds(application),
+            biometricEnrolled = BiometricUnlock.isEnrolled(application),
+            batteryPromptDismissed = DeviceChecks.batteryPromptDismissed(application),
+        ),
+    )
     val state: StateFlow<UiState> = _state
 
     private var messenger: MobileMessenger? = null
 
-    fun unlock(storageDir: String, passphrase: String) {
+    /**
+     * Passphrase sealed for biometric unlock during this start attempt. It
+     * is written to disk only once the session is up, so a mistyped
+     * passphrase is never remembered.
+     */
+    @Volatile
+    private var pendingSeal: SealedPassphrase? = null
+
+    /** elapsedRealtime at which the app left the screen, if it has. */
+    private var backgroundedAt: Long? = null
+
+    /**
+     * Starts a session. [remember] is the same passphrase already sealed
+     * by [BiometricUnlock]; it is stored once the start succeeds.
+     */
+    fun unlock(storageDir: String, passphrase: String, remember: SealedPassphrase? = null) {
         if (passphrase.isEmpty()) {
             _state.update { it.copy(status = "passphrase must not be empty") }
             return
@@ -81,6 +115,7 @@ class MessengerViewModel(application: Application) :
             thread { runCatching { old.shutdown() } }
         }
         try {
+            pendingSeal = remember
             messenger = MobileMessenger.start(storageDir, passphrase, this)
             _state.update { it.copy(phase = Phase.CONNECTING, status = "connecting to the mixnet…") }
             // From here on the session must survive the app going to the
@@ -88,12 +123,101 @@ class MessengerViewModel(application: Application) :
             // for starting a foreground service).
             MessengerService.start(getApplication<Application>())
         } catch (e: Exception) {
+            pendingSeal = null
             _state.update { it.copy(status = "start failed: ${e.message}") }
         }
     }
 
     /** UI-side notice (e.g. "card copied") surfaced in the status line. */
     fun note(text: String) = _state.update { it.copy(status = text) }
+
+    // ── Settings, app lock and device state (main thread) ──
+
+    fun openSettings() = _state.update { it.copy(settingsOpen = true) }
+
+    fun closeSettings() = _state.update { it.copy(settingsOpen = false) }
+
+    /** Called from the activity's onResume: system settings may have changed. */
+    fun onResume() = _state.update { it.copy(resumeCount = it.resumeCount + 1) }
+
+    /** Called when the activity leaves the screen (not on rotation). */
+    fun onBackground() {
+        backgroundedAt = SystemClock.elapsedRealtime()
+    }
+
+    /**
+     * Called when the activity is back on screen: covers a running session
+     * with the PIN screen if it was away for longer than the grace period.
+     */
+    fun onForeground() {
+        val since = backgroundedAt ?: return
+        backgroundedAt = null
+        val app = getApplication<Application>()
+        if (_state.value.phase == Phase.LOCKED || !AppLock.isEnabled(app)) return
+        val awayMs = SystemClock.elapsedRealtime() - since
+        if (awayMs >= AppLock.graceSeconds(app) * 1000L) {
+            _state.update { it.copy(appLocked = true, lockNotice = "") }
+        }
+    }
+
+    fun submitPin(pin: String) {
+        when (val result = AppLock.verify(getApplication<Application>(), pin)) {
+            is PinResult.Ok ->
+                _state.update { it.copy(appLocked = false, lockNotice = "") }
+            is PinResult.Wrong ->
+                _state.update { it.copy(lockNotice = "Wrong PIN") }
+            is PinResult.Throttled ->
+                _state.update {
+                    it.copy(lockNotice = "Too many wrong attempts. Wait ${result.seconds} s")
+                }
+        }
+    }
+
+    fun setPin(pin: String) {
+        val app = getApplication<Application>()
+        val saved = AppLock.setPin(app, pin)
+        _state.update {
+            it.copy(
+                pinEnabled = AppLock.isEnabled(app),
+                graceSeconds = AppLock.graceSeconds(app),
+                status = if (saved) "app lock enabled" else "could not save the PIN",
+            )
+        }
+    }
+
+    /**
+     * No old-PIN check on purpose: this is only reachable from an unlocked
+     * session, and it is the way back for a forgotten PIN (close the app,
+     * open it with the passphrase, remove the PIN here).
+     */
+    fun removePin() {
+        AppLock.clear(getApplication<Application>())
+        _state.update { it.copy(pinEnabled = false, status = "app lock removed") }
+    }
+
+    fun cycleGrace() {
+        val app = getApplication<Application>()
+        val choices = AppLock.GRACE_CHOICES
+        val next = choices[(choices.indexOf(AppLock.graceSeconds(app)) + 1) % choices.size]
+        AppLock.setGraceSeconds(app, next)
+        _state.update { it.copy(graceSeconds = next) }
+    }
+
+    fun forgetBiometrics() {
+        BiometricUnlock.forget(getApplication<Application>())
+        _state.update { it.copy(biometricEnrolled = false, status = "biometric unlock removed") }
+    }
+
+    /** Re-reads the stored flag after [BiometricUnlock] dropped a stale key. */
+    fun refreshBiometrics() {
+        val enrolled = BiometricUnlock.isEnrolled(getApplication<Application>())
+        _state.update { it.copy(biometricEnrolled = enrolled) }
+    }
+
+    fun dismissBatteryPrompt() {
+        DeviceChecks.dismissBatteryPrompt(getApplication<Application>())
+        _state.update { it.copy(batteryPromptDismissed = true) }
+    }
 
     fun addContact(card: String, alias: String) {
         runCatching { messenger?.addContact(card.trim(), alias.ifBlank { "unnamed" }) }
@@ -157,14 +281,30 @@ class MessengerViewModel(application: Application) :
     /** Deletes the store and transport keys (locked screen only). */
     fun resetStore(storageDir: String) {
         File(storageDir).deleteRecursively()
-        _state.update { it.copy(status = "store reset — choose a new passphrase") }
+        // The sealed passphrase belonged to the store that is now gone.
+        BiometricUnlock.forget(getApplication<Application>())
+        _state.update {
+            it.copy(biometricEnrolled = false, status = "store reset — choose a new passphrase")
+        }
     }
 
     // ── MobileEvents (runtime threads; StateFlow.update is thread-safe) ──
 
     override fun onReady(ownCard: String) {
+        // The passphrase opened the store and the session is up: only now
+        // is the sealed copy worth keeping.
+        val sealed = pendingSeal
+        pendingSeal = null
+        if (sealed != null) {
+            BiometricUnlock.store(getApplication<Application>(), sealed)
+        }
         _state.update {
-            it.copy(phase = Phase.READY, ownCard = ownCard, status = "connected — share your card")
+            it.copy(
+                phase = Phase.READY,
+                ownCard = ownCard,
+                status = "connected — share your card",
+                biometricEnrolled = if (sealed != null) true else it.biometricEnrolled,
+            )
         }
     }
 
@@ -262,8 +402,16 @@ class MessengerViewModel(application: Application) :
     }
 
     override fun onStartupFailed(reason: String) {
+        pendingSeal = null
         MessengerService.stop(getApplication<Application>())
-        _state.update { it.copy(phase = Phase.LOCKED, status = reason) }
+        _state.update {
+            it.copy(
+                phase = Phase.LOCKED,
+                status = reason,
+                appLocked = false,
+                settingsOpen = false,
+            )
+        }
     }
 
     override fun onError(context: String) {

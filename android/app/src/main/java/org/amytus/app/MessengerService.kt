@@ -35,6 +35,7 @@ class MessengerService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        running = true
         Notifications.ensureChannels(this)
         val notification = Notifications.connection(this)
         if (Build.VERSION.SDK_INT >= 34) {
@@ -66,12 +67,18 @@ class MessengerService : Service() {
     }
 
     override fun onDestroy() {
+        running = false
         wakeLock?.let { if (it.isHeld) it.release() }
         wakeLock = null
         super.onDestroy()
     }
 
     companion object {
+        /** Whether the service is up; read by the Settings checklist. */
+        @Volatile
+        var running: Boolean = false
+            private set
+
         /** Call only while the activity is on screen (Android 12+ rule). */
         fun start(context: Context) {
             runCatching {
@@ -92,7 +99,7 @@ object Notifications {
     const val CONNECTION_ID = 1
     private const val MESSAGE_ID = 2
     private const val CHANNEL_CONNECTION = "connection"
-    private const val CHANNEL_MESSAGES = "messages"
+    const val CHANNEL_MESSAGES = "messages"
 
     /** Whether [MainActivity] is on screen (set from its onStart/onStop). */
     @Volatile
@@ -146,12 +153,19 @@ object Notifications {
      */
     fun newMessage(context: Context) {
         if (appVisible) return
+        post(context, "New message")
+    }
+
+    /** Posts the same alert on demand, so the user can see what it looks like. */
+    fun test(context: Context) = post(context, "Test notification")
+
+    private fun post(context: Context, text: String) {
         runCatching {
             ensureChannels(context)
             val notification = Notification.Builder(context, CHANNEL_MESSAGES)
                 .setSmallIcon(android.R.drawable.stat_notify_chat)
                 .setContentTitle("amytus")
-                .setContentText("New message")
+                .setContentText(text)
                 .setAutoCancel(true)
                 .setVisibility(Notification.VISIBILITY_SECRET)
                 .setContentIntent(openApp(context))

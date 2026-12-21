@@ -124,13 +124,36 @@ and no content; no push service is in the path. Residual weaknesses:
   long time, Android suspends network access between maintenance windows
   regardless of the service, unless the user exempts the app from battery
   optimization. During those gaps the client is silent — an observable
-  pattern — and messages wait at the gateway.
+  pattern — and messages wait at the gateway. The app asks for the
+  exemption once and lists it, with the other device settings that affect
+  background delivery, in a checklist under Settings; the decision stays
+  with the user.
 - **Presence.** An open session is visible to the user's own gateway as a
   long-lived connection; closing the app ends it.
 - **Notification.** The alert shows anyone looking at the phone that a
   message arrived (never from whom, or what it says).
 - **iOS.** Not supported: no background mode there keeps a mixnet client
   running, so an iOS port would need option (b) or a push service.
+
+The Android app also has two optional conveniences that live entirely in
+the app layer. Neither changes the protocol or the encrypted store, and
+both are off by default:
+
+- **App lock (PIN).** Covers a session that is already running once the
+  app has been in the background longer than a grace period. It is a
+  screen lock, not encryption: it does nothing for data at rest and stops
+  mattering when the process ends, at which point the storage passphrase
+  is what opens the app. Only an HMAC of the PIN is kept, under a
+  non-exportable Android Keystore key, so the short PIN cannot be
+  brute-forced from a copy of the app's files; wrong attempts are delayed,
+  not counted towards a wipe.
+- **Biometric unlock.** Stores the storage passphrase on the device,
+  encrypted with an Android Keystore key that is released only after a
+  strong biometric match and is invalidated when a new biometric is
+  enrolled. The store's own encryption is unchanged, but its protection
+  now also rests on the device's Keystore and biometric sensor instead of
+  on a secret held only in memory: whoever can pass the phone's biometric
+  check can open the app. Users for whom that matters should leave it off.
 
 The `core` crate is unaffected: it stays platform-agnostic (FFI-clean
 facade, transport behind a trait, no platform assumptions).
