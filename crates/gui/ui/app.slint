@@ -40,49 +40,38 @@ global Theme {
     in-out property <color> scrim: #05070acc;
 }
 
-// The app mark: a violet tile with three relays joined by a path.
+// One filled shape of the app mark, in the mark's 1024-unit drawing space.
+component LogoShape inherits Path {
+    width: 100%;
+    height: 100%;
+    viewbox-width: 1024;
+    viewbox-height: 1024;
+}
+
+// The app mark: a leaping unicorn over a paint splash. Drawn from path data,
+// so there is no image asset to load at run time.
 component LogoMark inherits Rectangle {
     in property <length> diameter: 40px;
     width: root.diameter;
     height: root.diameter;
     border-radius: root.diameter * 0.26;
-    background: Theme.violet;
+    background: #12161d;
+    clip: true;
 
-    Path {
-        x: root.diameter * 0.22;
-        y: root.diameter * 0.22;
-        width: root.diameter * 0.56;
-        height: root.diameter * 0.56;
-        viewbox-width: 100;
-        viewbox-height: 100;
-        commands: "M 8 78 L 50 20 L 92 78";
-        stroke: #ffffffc0;
-        stroke-width: root.diameter * 0.045;
-    }
-    Rectangle {
-        x: root.diameter * 0.192;
-        y: root.diameter * 0.584;
-        width: root.diameter * 0.146;
-        height: root.diameter * 0.146;
-        border-radius: self.width / 2;
-        background: white;
-    }
-    Rectangle {
-        x: root.diameter * 0.427;
-        y: root.diameter * 0.259;
-        width: root.diameter * 0.146;
-        height: root.diameter * 0.146;
-        border-radius: self.width / 2;
-        background: white;
-    }
-    Rectangle {
-        x: root.diameter * 0.662;
-        y: root.diameter * 0.584;
-        width: root.diameter * 0.146;
-        height: root.diameter * 0.146;
-        border-radius: self.width / 2;
-        background: white;
-    }
+    LogoShape { fill: #8b5cf6; commands: "M359 518C301 501 267 462 226 423C194 393 177 370 192 348C212 317 246 341 268 345C307 354 300 319 268 296C225 265 171 248 168 191C162 120 231 72 297 76C369 77 420 122 426 185C432 239 416 279 439 324C466 377 497 422 453 471Z"; }
+    LogoShape { fill: #cf008b; commands: "M453 473C479 430 467 395 446 350C408 293 425 238 463 204C503 170 533 151 566 107C595 68 624 38 664 44C716 49 740 90 725 134C715 164 682 188 681 222C680 278 735 310 788 328C842 349 823 396 775 430C731 463 684 487 651 528Z"; }
+    LogoShape { fill: #ff299c; commands: "M674 471C739 456 780 394 822 344C851 306 881 280 926 289C976 298 998 345 983 394C972 434 937 452 902 478C876 497 857 519 894 520C944 518 980 546 974 588C968 635 932 650 888 651C842 651 822 667 794 697C768 726 735 728 695 709L615 623Z"; }
+    LogoShape { fill: #ff7510; commands: "M391 512C326 495 289 454 246 415C200 372 148 341 95 360C43 377 25 415 42 454C59 497 104 500 150 510C196 522 194 553 163 584C128 620 74 623 49 661C20 704 48 766 89 770C125 774 158 729 194 735C232 740 197 794 225 822C259 856 312 804 344 790C377 776 407 797 429 776C460 749 457 700 486 673C512 651 539 628 525 589Z"; }
+    LogoShape { fill: #ffe20b; commands: "M522 644C478 653 456 693 438 736C420 783 393 785 364 768C324 740 299 760 270 788C246 810 230 835 243 834C272 835 300 796 322 809C350 826 313 860 305 891C287 948 321 990 372 993C439 999 451 941 463 899C474 859 491 843 513 863C542 891 571 909 590 889C618 859 610 808 586 769L548 681Z"; }
+    LogoShape { fill: #00cfe4; commands: "M526 643C573 627 610 651 656 674C703 700 740 716 785 731C842 749 895 780 899 828C906 877 867 918 816 915C758 912 741 870 710 835C681 803 647 798 630 812C610 827 618 865 594 887C615 820 587 786 547 748C514 716 491 689 518 650Z"; }
+    LogoShape { fill: #8b5cf6; commands: "M96 278A31 31 0 1 0 158 278A31 31 0 1 0 96 278Z"; }
+    LogoShape { fill: #cf008b; commands: "M474 87A26 26 0 1 0 526 87A26 26 0 1 0 474 87Z"; }
+    LogoShape { fill: #ffe20b; commands: "M824 123A30 30 0 1 0 884 123A30 30 0 1 0 824 123Z"; }
+    LogoShape { fill: #00cfe4; commands: "M879 715A27 27 0 1 0 933 715A27 27 0 1 0 879 715Z"; }
+    LogoShape { fill: #ff299c; commands: "M651 895A25 25 0 1 0 701 895A25 25 0 1 0 651 895Z"; }
+    LogoShape { fill: #ffe20b; commands: "M180 903A27 27 0 1 0 234 903A27 27 0 1 0 180 903Z"; }
+    LogoShape { fill: #ffffff; commands: "M705 248C685 216 655 207 624 212C574 218 550 255 514 263C495 267 481 260 471 248C468 284 490 309 530 310C495 319 476 337 447 343C427 348 406 339 393 328C395 371 430 406 473 409C533 416 556 379 584 337C606 302 630 275 666 267C611 305 589 344 564 397C541 448 519 467 463 466C407 465 374 481 339 505C309 497 297 475 265 456C218 428 176 445 145 474C119 496 109 526 86 538C71 547 54 545 41 535C47 571 78 593 117 590C153 588 169 571 191 546C209 526 229 512 256 514C225 521 204 545 185 578C162 620 140 630 97 631C120 665 164 674 200 662C236 649 245 623 257 588C268 558 289 538 315 535C297 563 293 587 297 616C301 648 286 658 260 668C233 679 232 691 219 722C210 742 200 766 184 778C174 785 160 779 152 793C144 807 139 826 134 843C131 854 138 855 153 850C184 840 207 824 223 797C240 771 247 744 270 724C293 705 321 701 352 690C398 675 423 655 440 623C445 613 455 617 473 619C531 627 588 610 632 576C645 595 662 591 684 580C723 561 754 545 777 539C781 537 784 538 788 543L815 574C821 579 817 586 809 595L793 612C779 627 788 648 800 664C806 672 811 671 819 661C835 641 847 612 857 588C864 574 859 568 849 557L801 503C790 489 781 487 764 491L706 507C711 486 706 466 697 446C685 417 686 380 702 353C718 369 737 371 760 371C767 371 771 379 782 387C805 405 826 397 833 374C841 351 823 342 807 325L778 288L917 162L749 256C750 235 750 216 748 208C746 198 718 222 708 243Z"; }
+    LogoShape { fill: #ffffff; commands: "M765 588C755 584 739 591 728 598C721 604 714 626 706 633C693 643 673 638 666 653C661 665 659 692 663 703C664 709 670 708 678 703C699 693 721 679 735 665C744 654 759 623 766 607C770 598 770 591 765 588Z"; }
 }
 
 // Round avatar with the contact's initial; the tone is stable per contact.

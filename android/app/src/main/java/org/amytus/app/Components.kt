@@ -1,6 +1,6 @@
 package org.amytus.app
 
-import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -32,11 +32,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -44,33 +42,19 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 /**
- * The app mark: a violet tile with three relays joined by a path — a
- * message hopping through a mixnet. Drawn in code so there is no bitmap
- * asset to ship.
+ * The app mark: a leaping unicorn over a paint splash. It comes from the
+ * vector drawable `ic_logo` (path data only), so there is no bitmap asset
+ * to ship.
  */
 @Composable
 internal fun LogoMark(size: Dp) {
-    Box(
+    Image(
+        painter = painterResource(R.drawable.ic_logo),
+        contentDescription = null,
         modifier = Modifier
             .size(size)
-            .clip(RoundedCornerShape(size * 0.26f))
-            .background(Brush.linearGradient(listOf(Palette.Violet, Palette.VioletDeep))),
-        contentAlignment = Alignment.Center,
-    ) {
-        Canvas(Modifier.size(size * 0.56f)) {
-            val w = this.size.width
-            val h = this.size.height
-            val a = Offset(w * 0.08f, h * 0.78f)
-            val b = Offset(w * 0.50f, h * 0.20f)
-            val c = Offset(w * 0.92f, h * 0.78f)
-            val stroke = w * 0.075f
-            drawLine(Color.White.copy(alpha = 0.75f), a, b, strokeWidth = stroke, cap = StrokeCap.Round)
-            drawLine(Color.White.copy(alpha = 0.75f), b, c, strokeWidth = stroke, cap = StrokeCap.Round)
-            drawCircle(Color.White, radius = w * 0.13f, center = a)
-            drawCircle(Color.White, radius = w * 0.13f, center = b)
-            drawCircle(Color.White, radius = w * 0.13f, center = c)
-        }
-    }
+            .clip(RoundedCornerShape(size * 0.26f)),
+    )
 }
 
 /** Up to two initials of [name], for the avatar. */
