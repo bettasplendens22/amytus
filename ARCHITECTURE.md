@@ -120,6 +120,11 @@ rejected because the gateway could then link the two addresses. Declared
 limit: if the peer is offline for the announcement (or both sides move at
 once), the cards have to be exchanged again.
 
+A second declared limit: the client has no way to move to another
+gateway. A persistent profile always returns to the gateway it
+registered with, so it cannot be opened while that gateway is
+unreachable (THREAT_MODEL §5).
+
 ### D12 — The Android TLS incident (vendored, patched certificate verifier)
 
 Android could not connect while desktop could. On-device logcat traced it
@@ -183,9 +188,15 @@ dialog.
 ## Roadmap
 
 - **Outer-layer re-keying follow-ups.** Periodic re-keying with fresh
-  ML-KEM exchanges is implemented and experimental. Possible next steps:
-  a formal model of the re-key exchange (e.g. in ProVerif), and showing
-  the current epoch in the UI.
+  ML-KEM exchanges is implemented and experimental; the safety-number
+  dialog shows the current epoch. A possible next step is a formal
+  model of the re-key exchange (e.g. in ProVerif).
+- **Changing gateway in persistent mode.** nym-sdk can register a
+  client's existing keys with a different gateway; exposing that would
+  let a profile outlive its gateway, with the new address announced
+  in-band (D10).
+- **A passphrase-strength check** when a store is created; today any
+  passphrase is accepted.
 - **Measuring cover traffic.** The client inherits nym-sdk's defaults; the
   actual real-to-cover ratio has not been measured here.
 
