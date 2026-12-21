@@ -1,25 +1,161 @@
 // amytus desktop UI. Dark, quiet, native (no webview, D5).
+// Palette, radii and type scale follow the Android client (Theme.kt).
 
-import { Button, LineEdit, TextEdit, ListView, Switch } from "std-widgets.slint";
+import { Button, LineEdit, TextEdit, ListView, Switch, Palette } from "std-widgets.slint";
 
 export struct ContactItem {
     id: int,
     alias: string,
     unread: int,
     preview: string,
+    initial: string,
+    tone: int,
+    time: string,
 }
 
 export struct MessageItem {
     mine: bool,
     text: string,
+    meta: string,
+    failed: bool,
+}
+
+// Shared colours (Theme.kt: AmytusColors and Palette).
+global Theme {
+    in-out property <color> background: #0e1116;
+    in-out property <color> panel: #12161d;
+    in-out property <color> surface: #161b22;
+    in-out property <color> outline: #232a34;
+    in-out property <color> hover: #191e27;
+    in-out property <color> selected: #221d3a;
+    in-out property <color> foreground: #e6e8ec;
+    in-out property <color> muted: #9ba3af;
+    in-out property <color> violet: #8b5cf6;
+    in-out property <color> violet-soft: #b9a7f9;
+    in-out property <color> good: #34d399;
+    in-out property <color> pending: #d3b45c;
+    in-out property <color> warn: #e0655a;
+    in-out property <color> bubble-mine: #2b2250;
+    in-out property <color> bubble-theirs: #1a2029;
+    in-out property <color> scrim: #05070acc;
+}
+
+// The app mark: a violet tile with three relays joined by a path.
+component LogoMark inherits Rectangle {
+    in property <length> diameter: 40px;
+    width: root.diameter;
+    height: root.diameter;
+    border-radius: root.diameter * 0.26;
+    background: Theme.violet;
+
+    Path {
+        x: root.diameter * 0.22;
+        y: root.diameter * 0.22;
+        width: root.diameter * 0.56;
+        height: root.diameter * 0.56;
+        viewbox-width: 100;
+        viewbox-height: 100;
+        commands: "M 8 78 L 50 20 L 92 78";
+        stroke: #ffffffc0;
+        stroke-width: root.diameter * 0.045;
+    }
+    Rectangle {
+        x: root.diameter * 0.192;
+        y: root.diameter * 0.584;
+        width: root.diameter * 0.146;
+        height: root.diameter * 0.146;
+        border-radius: self.width / 2;
+        background: white;
+    }
+    Rectangle {
+        x: root.diameter * 0.427;
+        y: root.diameter * 0.259;
+        width: root.diameter * 0.146;
+        height: root.diameter * 0.146;
+        border-radius: self.width / 2;
+        background: white;
+    }
+    Rectangle {
+        x: root.diameter * 0.662;
+        y: root.diameter * 0.584;
+        width: root.diameter * 0.146;
+        height: root.diameter * 0.146;
+        border-radius: self.width / 2;
+        background: white;
+    }
+}
+
+// Round avatar with the contact's initial; the tone is stable per contact.
+component Avatar inherits Rectangle {
+    in property <string> initial;
+    in property <int> tone;
+    in property <length> diameter: 40px;
+    width: root.diameter;
+    height: root.diameter;
+    border-radius: root.diameter / 2;
+    background: root.tone == 1 ? #2f7d6b
+        : root.tone == 2 ? #9a5b2e
+        : root.tone == 3 ? #2e6b9a
+        : root.tone == 4 ? #8a3f6e
+        : root.tone == 5 ? #5c6b2e
+        : #6d4fd6;
+
+    Text {
+        width: parent.width;
+        height: parent.height;
+        text: root.initial;
+        color: white;
+        font-size: root.diameter * 0.4;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+// Modal surface: a dimmed backdrop (a click on it dismisses) with a
+// centred card. Clicks on the card itself are absorbed by its own
+// TouchArea, so they never reach the backdrop.
+component DialogCard inherits Rectangle {
+    in property <length> card-width: 480px;
+    callback dismiss();
+    background: Theme.scrim;
+
+    TouchArea {
+        clicked => { root.dismiss(); }
+    }
+    VerticalLayout {
+        alignment: center;
+        HorizontalLayout {
+            alignment: center;
+            Rectangle {
+                width: root.card-width;
+                background: Theme.surface;
+                border-radius: 18px;
+                border-width: 1px;
+                border-color: Theme.outline;
+                drop-shadow-blur: 24px;
+                drop-shadow-color: #00000090;
+                TouchArea { }
+                VerticalLayout {
+                    padding: 24px;
+                    spacing: 14px;
+                    @children
+                }
+            }
+        }
+    }
 }
 
 export component MainWindow inherits Window {
     title: "amytus";
     preferred-width: 1280px;
     preferred-height: 800px;
-    background: #0e1116;
+    background: Theme.background;
     default-font-size: 14px;
+
+    // The UI is dark by design: keep the stock widgets dark as well,
+    // whatever the system colour scheme is.
+    init => { Palette.color-scheme = ColorScheme.dark; }
 
     in property <string> app-state: "locked"; // locked | connecting | ready
     in property <string> status-text: "";
@@ -55,74 +191,85 @@ export component MainWindow inherits Window {
 
     // ── Locked screen ────────────────────────────────────────────────
     if root.app-state == "locked": Rectangle {
-        background: #0e1116;
+        background: Theme.background;
         VerticalLayout {
             alignment: center;
-            spacing: 18px;
-            Text {
-                text: "amytus";
-                color: #8b5cf6;
-                font-size: 44px;
-                font-weight: 700;
-                horizontal-alignment: center;
-            }
-            Text {
-                text: "private messaging over the Nym mixnet";
-                color: #8b93a1;
-                horizontal-alignment: center;
-            }
             HorizontalLayout {
-                alignment: center;
-                pass := LineEdit {
-                    width: 320px;
-                    input-type: InputType.password;
-                    placeholder-text: "storage passphrase";
-                    accepted => { root.unlock(self.text); }
-                }
-            }
-            HorizontalLayout {
-                alignment: center;
-                Button {
-                    text: "Unlock";
-                    primary: true;
-                    clicked => {
-                        root.confirm-reset = false;
-                        root.unlock(pass.text);
-                    }
-                }
-            }
-            Text {
-                text: root.status-text;
-                color: #e0655a;
-                horizontal-alignment: center;
-            }
-            HorizontalLayout {
-                alignment: center;
-                Button {
-                    text: root.confirm-reset
-                        ? "Click again to DELETE the store and start over"
-                        : "Forgot passphrase? Reset store…";
-                    clicked => {
-                        if (root.confirm-reset) {
-                            root.confirm-reset = false;
-                            root.reset-store();
-                        } else {
-                            root.confirm-reset = true;
-                        }
-                    }
-                }
-            }
-            HorizontalLayout {
-                // Centers the fixed-width block itself — a bare Text child
+                // Centers the fixed-width card itself — a fixed-width child
                 // of a VerticalLayout sits at the left edge.
                 alignment: center;
-                Text {
-                    text: "Resetting deletes the encrypted store and transport keys on this device. In ephemeral mode there is nothing stored; in persistent mode your identity, contacts and history are erased.";
-                    color: #8b93a1;
-                    font-size: 11px;
-                    horizontal-alignment: center;
-                    wrap: word-wrap;
+                Rectangle {
                     width: 420px;
+                    background: Theme.surface;
+                    border-radius: 20px;
+                    border-width: 1px;
+                    border-color: Theme.outline;
+                    VerticalLayout {
+                        padding: 32px;
+                        spacing: 14px;
+                        HorizontalLayout {
+                            alignment: center;
+                            LogoMark { diameter: 64px; }
+                        }
+                        Text {
+                            text: "amytus";
+                            color: Theme.foreground;
+                            font-size: 30px;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                        }
+                        Text {
+                            text: "private messaging over the Nym mixnet";
+                            color: Theme.muted;
+                            font-size: 13px;
+                            horizontal-alignment: center;
+                            wrap: word-wrap;
+                        }
+                        pass := LineEdit {
+                            input-type: InputType.password;
+                            placeholder-text: "storage passphrase";
+                            accepted => { root.unlock(self.text); }
+                        }
+                        Button {
+                            text: "Unlock";
+                            primary: true;
+                            clicked => {
+                                root.confirm-reset = false;
+                                root.unlock(pass.text);
+                            }
+                        }
+                        Text {
+                            text: root.status-text;
+                            color: Theme.warn;
+                            font-size: 12px;
+                            horizontal-alignment: center;
+                            wrap: word-wrap;
+                        }
+                        Rectangle {
+                            height: 1px;
+                            background: Theme.outline;
+                        }
+                        Button {
+                            text: root.confirm-reset
+                                ? "Click again to DELETE the store and start over"
+                                : "Forgot passphrase? Reset store…";
+                            clicked => {
+                                if (root.confirm-reset) {
+                                    root.confirm-reset = false;
+                                    root.reset-store();
+                                } else {
+                                    root.confirm-reset = true;
+                                }
+                            }
+                        }
+                        Text {
+                            text: "Resetting deletes the encrypted store and transport keys on this device. In ephemeral mode there is nothing stored; in persistent mode your identity, contacts and history are erased.";
+                            color: Theme.muted;
+                            font-size: 11px;
+                            horizontal-alignment: center;
+                            wrap: word-wrap;
+                        }
+                    }
                 }
             }
         }
@@ -130,44 +277,79 @@ export component MainWindow inherits Window {
 
     // ── Main layout ──────────────────────────────────────────────────
     if root.app-state != "locked": HorizontalLayout {
-        // Sidebar
+        // ── Sidebar ──────────────────────────────────────────────────
         Rectangle {
             width: 320px;
-            background: #12161d;
+            background: Theme.panel;
 
             VerticalLayout {
-                padding: 14px;
-                spacing: 10px;
+                padding: 16px;
+                spacing: 12px;
 
-                Text {
-                    text: "amytus";
-                    color: #8b5cf6;
-                    font-size: 22px;
-                    font-weight: 700;
-                }
-                Text {
-                    text: root.app-state == "ready" ? "● connected" : "○ connecting…";
-                    color: root.app-state == "ready" ? #34d399 : #d3b45c;
-                    font-size: 12px;
+                // App title and connection status.
+                HorizontalLayout {
+                    spacing: 12px;
+                    VerticalLayout {
+                        alignment: center;
+                        LogoMark { diameter: 38px; }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 3px;
+                        Text {
+                            text: "amytus";
+                            color: Theme.foreground;
+                            font-size: 20px;
+                            font-weight: 700;
+                            overflow: elide;
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 8px;
+                                    height: 8px;
+                                    border-radius: 4px;
+                                    background: root.app-state == "ready" ? Theme.good : Theme.pending;
+                                }
+                            }
+                            Text {
+                                text: root.app-state != "ready"
+                                    ? "connecting…"
+                                    : root.persist-enabled
+                                        ? "connected · persistent profile"
+                                        : "connected · ephemeral session";
+                                color: Theme.muted;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+                    }
                 }
 
                 // ── Message persistence mode (ADR D8) ────────────────────
                 Rectangle {
-                    background: #161b22;
-                    border-radius: 10px;
-                    height: 108px;
+                    vertical-stretch: 0;
+                    background: Theme.surface;
+                    border-radius: 14px;
                     VerticalLayout {
-                        padding: 10px;
+                        padding: 12px;
                         spacing: 6px;
                         HorizontalLayout {
                             spacing: 8px;
                             Text {
                                 text: "Profile persistence";
-                                color: #e5e7eb;
+                                color: Theme.foreground;
                                 font-size: 13px;
+                                font-weight: 600;
                                 vertical-alignment: center;
+                                overflow: elide;
+                                horizontal-stretch: 1;
                             }
                             Switch {
+                                horizontal-stretch: 0;
                                 checked <=> root.persist-enabled;
                                 toggled => {
                                     root.toggle-persistence(self.checked);
@@ -176,9 +358,9 @@ export component MainWindow inherits Window {
                         }
                         Text {
                             text: root.persist-enabled
-                                ? "ON: identity, contacts, sessions and messages are stored encrypted on this device and survive restarts. Your mixnet address becomes stable starting from the NEXT launch. Switching OFF deletes everything stored."
-                                : "OFF (default): ephemeral mode — identity, contacts, sessions and messages exist only in memory and are erased when the app closes. Every launch starts a fresh identity with a new card.";
-                            color: #8b93a1;
+                                ? "On: identity, contacts and messages are stored encrypted on this device. Your address stays the same from the next launch. Turning this off erases everything stored."
+                                : "Off: ephemeral. Everything lives in memory and is erased when the app closes; each launch starts a new identity and card.";
+                            color: Theme.muted;
                             font-size: 11px;
                             wrap: word-wrap;
                         }
@@ -188,6 +370,7 @@ export component MainWindow inherits Window {
                 HorizontalLayout {
                     spacing: 8px;
                     Button {
+                        horizontal-stretch: 1;
                         text: root.show-card ? "Hide my card" : "My card";
                         clicked => {
                             root.show-card = !root.show-card;
@@ -195,7 +378,9 @@ export component MainWindow inherits Window {
                         }
                     }
                     Button {
+                        horizontal-stretch: 1;
                         text: root.show-add ? "Cancel" : "Add contact";
+                        primary: !root.show-add;
                         clicked => {
                             root.show-add = !root.show-add;
                             if (root.show-add) { root.show-card = false; }
@@ -204,16 +389,29 @@ export component MainWindow inherits Window {
                 }
 
                 if root.show-add: Rectangle {
-                    background: #161b22;
-                    border-radius: 10px;
-                    height: 230px;
+                    vertical-stretch: 0;
+                    background: Theme.surface;
+                    border-radius: 14px;
                     VerticalLayout {
-                        padding: 10px;
-                        spacing: 6px;
+                        padding: 12px;
+                        spacing: 8px;
+                        Text {
+                            text: "Add a contact";
+                            color: Theme.foreground;
+                            font-size: 13px;
+                            font-weight: 600;
+                        }
                         alias-input := LineEdit {
                             placeholder-text: "alias";
                         }
                         card-input := TextEdit {
+                            height: 110px;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: "Paste the card your contact sent you.";
+                            color: Theme.muted;
+                            font-size: 11px;
                             wrap: word-wrap;
                         }
                         Button {
@@ -229,47 +427,80 @@ export component MainWindow inherits Window {
                     }
                 }
 
-                contact-list := ListView {
+                Text {
+                    text: "Conversations";
+                    color: Theme.muted;
+                    font-size: 12px;
+                    font-weight: 600;
+                }
+
+                ListView {
+                    vertical-stretch: 1;
                     for contact[index] in root.contacts: Rectangle {
-                        height: 54px;
-                        background: index == root.selected-index ? #1d2430 : transparent;
-                        border-radius: 8px;
-                        TouchArea {
+                        height: 64px;
+                        background: index == root.selected-index
+                            ? Theme.selected
+                            : row-touch.has-hover ? Theme.hover : transparent;
+                        border-radius: 12px;
+                        row-touch := TouchArea {
                             clicked => { root.select-contact(index); }
                         }
                         HorizontalLayout {
                             padding-left: 10px;
                             padding-right: 10px;
+                            spacing: 12px;
                             VerticalLayout {
                                 alignment: center;
-                                spacing: 2px;
+                                Avatar {
+                                    diameter: 42px;
+                                    initial: contact.initial;
+                                    tone: contact.tone;
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                spacing: 3px;
+                                horizontal-stretch: 1;
                                 Text {
                                     text: contact.alias;
-                                    color: #e5e7eb;
+                                    color: Theme.foreground;
                                     font-size: 14px;
+                                    font-weight: 600;
+                                    overflow: elide;
                                 }
                                 Text {
                                     text: contact.preview;
-                                    color: #8b93a1;
-                                    font-size: 11px;
+                                    color: Theme.muted;
+                                    font-size: 12px;
                                     overflow: elide;
-                                    max-width: 220px;
                                 }
                             }
-                            Rectangle { } // spacer
-                            if contact.unread > 0: VerticalLayout {
+                            VerticalLayout {
                                 alignment: center;
-                                Rectangle {
-                                    background: #8b5cf6;
-                                    border-radius: 9px;
-                                    width: 18px;
-                                    height: 18px;
-                                    Text {
-                                        text: contact.unread;
-                                        color: white;
-                                        font-size: 11px;
-                                        horizontal-alignment: center;
-                                        vertical-alignment: center;
+                                spacing: 4px;
+                                horizontal-stretch: 0;
+                                Text {
+                                    text: contact.time;
+                                    color: contact.unread > 0 ? Theme.violet-soft : Theme.muted;
+                                    font-size: 11px;
+                                    horizontal-alignment: right;
+                                }
+                                if contact.unread > 0: HorizontalLayout {
+                                    alignment: end;
+                                    Rectangle {
+                                        background: Theme.violet;
+                                        border-radius: 9px;
+                                        width: max(18px, badge-text.preferred-width + 10px);
+                                        height: 18px;
+                                        badge-text := Text {
+                                            width: parent.width;
+                                            height: parent.height;
+                                            text: contact.unread > 99 ? "99+" : "" + contact.unread;
+                                            color: white;
+                                            font-size: 11px;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
                                     }
                                 }
                             }
@@ -277,305 +508,390 @@ export component MainWindow inherits Window {
                     }
                 }
             }
+
+            // Hairline between the sidebar and the chat pane.
+            Rectangle {
+                x: parent.width - 1px;
+                width: 1px;
+                background: Theme.outline;
+            }
         }
 
-        // Chat pane
+        // ── Chat pane ────────────────────────────────────────────────
         Rectangle {
-            background: #0e1116;
+            horizontal-stretch: 1;
+            background: Theme.background;
             VerticalLayout {
-                padding: 14px;
-                spacing: 10px;
-
-                HorizontalLayout {
-                    spacing: 8px;
-                    Text {
-                        text: root.current-alias == "" ? "Select a contact" : root.current-alias;
-                        color: #e5e7eb;
-                        font-size: 18px;
-                        font-weight: 600;
-                        vertical-alignment: center;
-                    }
-                    Rectangle { } // spacer
-                    if root.current-alias != "": Button {
-                        text: "🛡 Verify";
-                        clicked => { root.get-safety-number(); }
-                    }
-                    if root.current-alias != "": Button {
-                        text: "✏";
-                        clicked => { root.show-rename = true; }
-                    }
-                    if root.current-alias != "": Button {
-                        text: "🗑";
-                        clicked => { root.confirm-delete = true; }
-                    }
-                    if root.current-alias != "": Button {
-                        text: "⏱ " + root.ttl-label;
-                        clicked => { root.cycle-ttl(); }
+                // Header: who, and labelled actions.
+                Rectangle {
+                    height: 64px;
+                    background: Theme.panel;
+                    HorizontalLayout {
+                        padding-left: 20px;
+                        padding-right: 16px;
+                        spacing: 12px;
+                        if root.current-alias != "": VerticalLayout {
+                            alignment: center;
+                            Avatar {
+                                diameter: 38px;
+                                initial: root.contacts[root.selected-index].initial;
+                                tone: root.contacts[root.selected-index].tone;
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 2px;
+                            horizontal-stretch: 1;
+                            Text {
+                                text: root.current-alias == "" ? "Select a contact" : root.current-alias;
+                                color: Theme.foreground;
+                                font-size: 17px;
+                                font-weight: 600;
+                                overflow: elide;
+                            }
+                            if root.current-alias != "": Text {
+                                text: root.ttl-label == "off"
+                                    ? "Disappearing messages off"
+                                    : root.ttl-label == "custom"
+                                        ? "Disappearing messages on"
+                                        : "Messages disappear after " + root.ttl-label;
+                                color: root.ttl-label == "off" ? Theme.muted : Theme.violet-soft;
+                                font-size: 12px;
+                                overflow: elide;
+                            }
+                        }
+                        if root.current-alias != "": VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 0;
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Button {
+                                    text: "Verify";
+                                    clicked => { root.get-safety-number(); }
+                                }
+                                Button {
+                                    text: "Rename";
+                                    clicked => { root.show-rename = true; }
+                                }
+                                Button {
+                                    text: "Delete";
+                                    clicked => { root.confirm-delete = true; }
+                                }
+                                // Cycles the timer: off → 1h → 24h → 7d → off.
+                                Button {
+                                    text: "Disappearing: " + root.ttl-label;
+                                    clicked => { root.cycle-ttl(); }
+                                }
+                            }
+                        }
                     }
                 }
+                Rectangle {
+                    height: 1px;
+                    background: Theme.outline;
+                }
 
-                message-list := ListView {
-                    for msg in root.messages: Rectangle {
-                        height: bubble.height + 10px;
-                        bubble := Rectangle {
-                            x: msg.mine ? parent.width - self.width - 6px : 6px;
-                            width: min(msg-text.preferred-width + 26px, 480px);
-                            height: msg-text.preferred-height + 18px;
-                            background: msg.mine ? #2b2250 : #1a2029;
-                            border-radius: 12px;
-                            border-width: 1px;
-                            border-color: msg.mine ? #8b5cf6 : #242c38;
-                            msg-text := Text {
-                                x: 13px;
-                                y: 9px;
-                                width: parent.width - 26px;
-                                text: msg.text;
-                                color: #e5e7eb;
+                // Empty state: no conversation open.
+                if root.current-alias == "": Rectangle {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 10px;
+                        HorizontalLayout {
+                            alignment: center;
+                            LogoMark { diameter: 56px; }
+                        }
+                        Text {
+                            text: root.contacts.length == 0
+                                ? "No conversations yet"
+                                : "No conversation selected";
+                            color: Theme.foreground;
+                            font-size: 18px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                        }
+                        HorizontalLayout {
+                            alignment: center;
+                            Text {
+                                width: 380px;
+                                text: root.contacts.length == 0
+                                    ? "Share your card with My card, then add your contact's card with Add contact."
+                                    : "Pick a contact on the left to open the conversation.";
+                                color: Theme.muted;
+                                font-size: 13px;
+                                horizontal-alignment: center;
                                 wrap: word-wrap;
                             }
                         }
                     }
                 }
 
-                HorizontalLayout {
-                    spacing: 8px;
-                    composer := LineEdit {
-                        placeholder-text: root.current-alias == ""
-                            ? "select a contact first"
-                            : "message (E2E, PQ-hybrid, via mixnet)";
-                        enabled: root.current-alias != "";
-                        accepted => {
-                            if (self.text != "") {
-                                root.send-message(self.text);
-                                self.text = "";
+                // Messages.
+                if root.current-alias != "": ListView {
+                    vertical-stretch: 1;
+                    for msg in root.messages: Rectangle {
+                        height: bubble.height + 8px;
+                        bubble := Rectangle {
+                            x: msg.mine ? parent.width - self.width - 16px : 16px;
+                            y: 4px;
+                            width: min(
+                                max(msg-text.preferred-width, meta.preferred-width) + 28px,
+                                max(240px, parent.width * 0.66));
+                            height: msg-text.preferred-height
+                                + (msg.meta == "" ? 0px : meta.preferred-height + 3px)
+                                + 18px;
+                            background: msg.mine ? Theme.bubble-mine : Theme.bubble-theirs;
+                            border-top-left-radius: 16px;
+                            border-top-right-radius: 16px;
+                            border-bottom-left-radius: msg.mine ? 16px : 4px;
+                            border-bottom-right-radius: msg.mine ? 4px : 16px;
+                            border-width: msg.failed ? 1px : 0px;
+                            border-color: Theme.warn;
+                            msg-text := Text {
+                                x: 14px;
+                                y: 9px;
+                                width: parent.width - 28px;
+                                text: msg.text;
+                                color: Theme.foreground;
+                                wrap: word-wrap;
+                            }
+                            // Age and, for own messages, the delivery state.
+                            meta := Text {
+                                x: 14px;
+                                y: 9px + msg-text.preferred-height + 3px;
+                                width: parent.width - 28px;
+                                text: msg.meta;
+                                color: msg.failed ? Theme.warn : Theme.muted;
+                                font-size: 11px;
+                                horizontal-alignment: right;
                             }
                         }
                     }
-                    Button {
-                        text: "Send";
-                        primary: true;
-                        enabled: root.current-alias != "";
-                        clicked => {
-                            if (composer.text != "") {
-                                root.send-message(composer.text);
-                                composer.text = "";
-                            }
-                        }
-                    }
                 }
 
-                Text {
-                    text: root.status-text;
-                    color: #8b93a1;
-                    font-size: 12px;
-                }
-            }
-        }
-    }
-
-    // ── Delete-conversation confirm overlay ──────────────────────────
-    if root.confirm-delete: Rectangle {
-        background: #0e1116f2;
-        TouchArea {
-            clicked => { root.confirm-delete = false; }
-        }
-        VerticalLayout {
-            alignment: center;
-            spacing: 14px;
-            Text {
-                text: "Delete this conversation?";
-                color: #e5e7eb;
-                font-size: 18px;
-                font-weight: 600;
-                horizontal-alignment: center;
-            }
-            Text {
-                text: "Are you sure you want to delete this conversation? The contact is removed and blocked, the local history is erased, and this action is irreversible.";
-                color: #8b93a1;
-                font-size: 12px;
-                horizontal-alignment: center;
-                wrap: word-wrap;
-                width: 460px;
-            }
-            HorizontalLayout {
-                alignment: center;
-                spacing: 10px;
-                Button {
-                    text: "Delete + block";
-                    clicked => {
-                        root.confirm-delete = false;
-                        root.delete-contact();
-                    }
-                }
-                Button {
-                    text: "Cancel";
-                    primary: true;
-                    clicked => { root.confirm-delete = false; }
-                }
-            }
-        }
-    }
-
-    // ── Safety-number overlay ────────────────────────────────
-    if root.show-safety: Rectangle {
-        background: #0e1116f2;
-        TouchArea {
-            clicked => { root.show-safety = false; }
-        }
-        VerticalLayout {
-            alignment: center;
-            spacing: 14px;
-            Text {
-                text: "Safety number with " + root.current-alias;
-                color: #e5e7eb;
-                font-size: 18px;
-                font-weight: 600;
-                horizontal-alignment: center;
-            }
-            HorizontalLayout {
-                alignment: center;
                 Rectangle {
-                    background: #161b22;
-                    border-radius: 10px;
-                    width: 560px;
-                    height: digits.preferred-height + 28px;
-                    digits := Text {
-                        x: 14px;
-                        y: 14px;
-                        width: parent.width - 28px;
-                        text: root.safety-digits;
-                        color: #b9a7f9;
-                        font-size: 20px;
-                        horizontal-alignment: center;
-                        wrap: word-wrap;
+                    height: 1px;
+                    background: Theme.outline;
+                }
+
+                // Composer and status line.
+                Rectangle {
+                    vertical-stretch: 0;
+                    background: Theme.panel;
+                    VerticalLayout {
+                        padding-left: 16px;
+                        padding-right: 16px;
+                        padding-top: 12px;
+                        padding-bottom: 10px;
+                        spacing: 6px;
+                        HorizontalLayout {
+                            spacing: 10px;
+                            composer := LineEdit {
+                                horizontal-stretch: 1;
+                                placeholder-text: root.current-alias == ""
+                                    ? "select a contact first"
+                                    : "message (E2E, PQ-hybrid, via mixnet)";
+                                enabled: root.current-alias != "";
+                                accepted => {
+                                    if (self.text != "") {
+                                        root.send-message(self.text);
+                                        self.text = "";
+                                    }
+                                }
+                            }
+                            Button {
+                                horizontal-stretch: 0;
+                                text: "Send";
+                                primary: true;
+                                enabled: root.current-alias != "";
+                                clicked => {
+                                    if (composer.text != "") {
+                                        root.send-message(composer.text);
+                                        composer.text = "";
+                                    }
+                                }
+                            }
+                        }
+                        Text {
+                            text: root.status-text;
+                            color: Theme.muted;
+                            font-size: 12px;
+                            overflow: elide;
+                        }
                     }
                 }
             }
-            Text {
-                text: "Compare these 12 groups with your contact over a channel you already trust (a call, in person). If they match, you are talking to the right person.";
-                color: #8b93a1;
-                font-size: 12px;
+        }
+    }
+
+    // ── Delete-conversation confirm dialog ───────────────────────────
+    if root.confirm-delete: DialogCard {
+        card-width: 460px;
+        dismiss => { root.confirm-delete = false; }
+        Text {
+            text: "Delete this conversation?";
+            color: Theme.foreground;
+            font-size: 18px;
+            font-weight: 600;
+            wrap: word-wrap;
+        }
+        Text {
+            text: "Are you sure you want to delete this conversation? The contact is removed and blocked, the local history is erased, and this action is irreversible.";
+            color: Theme.muted;
+            font-size: 13px;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            alignment: end;
+            spacing: 10px;
+            Button {
+                text: "Delete + block";
+                clicked => {
+                    root.confirm-delete = false;
+                    root.delete-contact();
+                }
+            }
+            Button {
+                text: "Cancel";
+                primary: true;
+                clicked => { root.confirm-delete = false; }
+            }
+        }
+    }
+
+    // ── Safety-number dialog ─────────────────────────────────────────
+    if root.show-safety: DialogCard {
+        card-width: 600px;
+        dismiss => { root.show-safety = false; }
+        Text {
+            text: "Safety number with " + root.current-alias;
+            color: Theme.foreground;
+            font-size: 18px;
+            font-weight: 600;
+            overflow: elide;
+        }
+        Rectangle {
+            background: Theme.background;
+            border-radius: 12px;
+            height: digits.preferred-height + 28px;
+            digits := Text {
+                x: 14px;
+                y: 14px;
+                width: parent.width - 28px;
+                text: root.safety-digits;
+                color: Theme.violet-soft;
+                font-size: 20px;
                 horizontal-alignment: center;
                 wrap: word-wrap;
-                width: 560px;
             }
+        }
+        Text {
+            text: "Compare these 12 groups with your contact over a channel you already trust (a call, in person). If they match, you are talking to the right person.";
+            color: Theme.muted;
+            font-size: 12px;
+            wrap: word-wrap;
+        }
+        VerticalLayout {
+            spacing: 4px;
             Text {
                 text: "Key epoch: " + root.safety-epoch;
-                color: #e5e7eb;
+                color: Theme.foreground;
                 font-size: 12px;
-                horizontal-alignment: center;
+                font-weight: 600;
             }
             Text {
                 text: "Outer-layer keys are renewed periodically; each renewal adds one.";
-                color: #8b93a1;
+                color: Theme.muted;
                 font-size: 12px;
-                horizontal-alignment: center;
                 wrap: word-wrap;
-                width: 560px;
             }
-            HorizontalLayout {
-                alignment: center;
-                spacing: 10px;
-                Button {
-                    text: root.safety-verified ? "✓ Verified — unmark" : "Mark as verified";
-                    primary: !root.safety-verified;
-                    clicked => { root.set-verified(!root.safety-verified); }
-                }
-                Button {
-                    text: "Close";
-                    clicked => { root.show-safety = false; }
-                }
+        }
+        HorizontalLayout {
+            alignment: end;
+            spacing: 10px;
+            Button {
+                text: root.safety-verified ? "Verified — unmark" : "Mark as verified";
+                primary: !root.safety-verified;
+                clicked => { root.set-verified(!root.safety-verified); }
+            }
+            Button {
+                text: "Close";
+                clicked => { root.show-safety = false; }
             }
         }
     }
 
-    // ── Rename overlay ───────────────────────────────────────
-    if root.show-rename: Rectangle {
-        background: #0e1116f2;
-        TouchArea {
-            clicked => { root.show-rename = false; }
+    // ── Rename dialog ────────────────────────────────────────────────
+    if root.show-rename: DialogCard {
+        card-width: 420px;
+        dismiss => { root.show-rename = false; }
+        Text {
+            text: "Rename " + root.current-alias;
+            color: Theme.foreground;
+            font-size: 18px;
+            font-weight: 600;
+            overflow: elide;
         }
-        VerticalLayout {
-            alignment: center;
-            spacing: 12px;
-            Text {
-                text: "Rename " + root.current-alias;
-                color: #e5e7eb;
-                font-size: 18px;
-                horizontal-alignment: center;
-            }
-            HorizontalLayout {
-                alignment: center;
-                rename-input := LineEdit {
-                    width: 320px;
-                    placeholder-text: "new alias";
-                    accepted => {
-                        if (self.text != "") {
-                            root.rename-contact(self.text);
-                            self.text = "";
-                            root.show-rename = false;
-                        }
-                    }
+        rename-input := LineEdit {
+            placeholder-text: "new alias";
+            accepted => {
+                if (self.text != "") {
+                    root.rename-contact(self.text);
+                    self.text = "";
+                    root.show-rename = false;
                 }
             }
-            HorizontalLayout {
-                alignment: center;
-                Button {
-                    text: "Save";
-                    primary: true;
-                    clicked => {
-                        if (rename-input.text != "") {
-                            root.rename-contact(rename-input.text);
-                            rename-input.text = "";
-                            root.show-rename = false;
-                        }
+        }
+        HorizontalLayout {
+            alignment: end;
+            spacing: 10px;
+            Button {
+                text: "Cancel";
+                clicked => { root.show-rename = false; }
+            }
+            Button {
+                text: "Save";
+                primary: true;
+                clicked => {
+                    if (rename-input.text != "") {
+                        root.rename-contact(rename-input.text);
+                        rename-input.text = "";
+                        root.show-rename = false;
                     }
                 }
             }
         }
     }
 
-    // ── My-card overlay ──────────────────────────────────────────────
+    // ── My-card dialog ───────────────────────────────────────────────
     // Text only: the ~2 KB PQ card is too dense for a usable QR code. Hand
     // it over through a channel you trust, then compare safety numbers.
-    if root.app-state != "locked" && root.show-card: Rectangle {
-        background: #0e1116f2;
-        TouchArea {
-            clicked => { root.show-card = false; }
+    if root.app-state != "locked" && root.show-card: DialogCard {
+        card-width: 720px;
+        dismiss => { root.show-card = false; }
+        Text {
+            text: "Your contact card";
+            color: Theme.foreground;
+            font-size: 18px;
+            font-weight: 600;
         }
-        // Visible way back — clicking outside the card still closes too.
-        Button {
-            x: 14px;
-            y: 14px;
-            text: "← Back";
-            clicked => { root.show-card = false; }
+        Text {
+            text: "Select it (Ctrl+A), copy it (Ctrl+C) and send it over a channel you trust. Then compare safety numbers with Verify.";
+            color: Theme.muted;
+            font-size: 12px;
+            wrap: word-wrap;
         }
-        VerticalLayout {
-            alignment: center;
-            spacing: 12px;
-            Text {
-                text: "Your contact card";
-                color: #e5e7eb;
-                font-size: 18px;
-                font-weight: 600;
-                horizontal-alignment: center;
-            }
-            Text {
-                text: "Select it (Ctrl+A), copy it (Ctrl+C) and send it over a channel you trust. Then compare safety numbers with 🛡 Verify.";
-                color: #8b93a1;
-                font-size: 12px;
-                horizontal-alignment: center;
-                wrap: word-wrap;
-            }
-            HorizontalLayout {
-                alignment: center;
-                TextEdit {
-                    width: 720px;
-                    height: 220px;
-                    read-only: true;
-                    text: root.own-card;
-                    wrap: word-wrap;
-                }
+        TextEdit {
+            height: 220px;
+            read-only: true;
+            text: root.own-card;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            alignment: end;
+            Button {
+                text: "Close";
+                clicked => { root.show-card = false; }
             }
         }
     }

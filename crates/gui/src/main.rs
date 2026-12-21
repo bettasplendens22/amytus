@@ -20,7 +20,8 @@ use slint::{ComponentHandle, ModelRc, VecModel, Weak};
 
 slint::include_modules!();
 
-/// One rendered message; `delivered` drives the ✓/✓✓ tick on own bubbles.
+/// One rendered message; `delivered` drives the delivery state shown under
+/// own bubbles.
 struct UiMessage {
     mine: bool,
     text: String,
@@ -73,7 +74,7 @@ struct AppState {
     unread: HashMap<u64, i32>,
     /// Disappearing-messages TTL per contact (mirrors on_ttl_changed).
     ttls: HashMap<u64, u32>,
-    /// Message ids whose send FAILED — rendered ✗.
+    /// Message ids whose send FAILED — rendered as "not delivered".
     failed: std::collections::HashSet<String>,
 }
 
@@ -98,30 +99,43 @@ fn next_ttl(seconds: u32) -> u32 {
 
 type Shared = Arc<Mutex<AppState>>;
 
+/// First character of `alias`, uppercased, for the avatar; "?" when empty.
+fn initial_of(alias: &str) -> String {
+    alias
+        .trim()
+        .chars()
+        .next()
+        .map_or_else(|| "?".to_owned(), |c| c.to_uppercase().collect())
+}
+
 fn contact_model(state: &AppState) -> ModelRc<ContactItem> {
     let items: Vec<ContactItem> = state
         .contacts
         .iter()
         .map(|(id, alias)| {
-            let preview = state
-                .messages
-                .get(id)
-                .and_then(|msgs| msgs.last())
-                .map(|last| {
-                    let body = &last.text;
-                    let age = rel_time(last.timestamp);
-                    if age.is_empty() {
-                        body.to_owned()
+            let last = state.messages.get(id).and_then(|msgs| msgs.last());
+            let preview = last.map_or_else(
+                || "No messages yet".to_owned(),
+                |last| {
+                    if last.mine {
+                        format!("You: {}", last.text)
                     } else {
-                        format!("{body} · {age}")
+                        last.text.clone()
                     }
-                })
+                },
+            );
+            let time = last
+                .map(|last| rel_time(last.timestamp))
                 .unwrap_or_default();
             ContactItem {
                 id: *id as i32,
                 alias: alias.clone().into(),
                 unread: state.unread.get(id).copied().unwrap_or(0),
                 preview: preview.into(),
+                initial: initial_of(alias).into(),
+                // Avatar colour, stable per contact (six tones in the UI).
+                tone: i32::try_from(*id % 6).unwrap_or(0),
+                time: time.into(),
             }
         })
         .collect();
@@ -135,25 +149,29 @@ fn message_model(state: &AppState) -> ModelRc<MessageItem> {
         .map(|msgs| {
             msgs.iter()
                 .map(|msg| {
-                    let tick = if state.failed.contains(&msg.id) {
-                        "✗"
+                    let failed = msg.mine && state.failed.contains(&msg.id);
+                    // Tri-state mark: a failed send must not look like
+                    // "sent, waiting for the acknowledgement".
+                    let mark = if !msg.mine {
+                        ""
+                    } else if failed {
+                        "not delivered"
                     } else if msg.delivered {
-                        "✓✓"
+                        "delivered"
                     } else {
-                        "✓"
+                        "sent"
                     };
                     let age = rel_time(msg.timestamp);
+                    let meta = match (age.is_empty(), mark.is_empty()) {
+                        (true, _) => mark.to_owned(),
+                        (false, true) => age,
+                        (false, false) => format!("{age} · {mark}"),
+                    };
                     MessageItem {
                         mine: msg.mine,
-                        // Delivery ticks and relative age ride inside the
-                        // bubble text: ✓ sent, ✓✓ acked.
-                        text: if msg.mine {
-                            format!("{}  {age} {tick}", msg.text).into()
-                        } else if age.is_empty() {
-                            msg.text.clone().into()
-                        } else {
-                            format!("{}  {age}", msg.text).into()
-                        },
+                        text: msg.text.clone().into(),
+                        meta: meta.into(),
+                        failed,
                     }
                 })
                 .collect()
