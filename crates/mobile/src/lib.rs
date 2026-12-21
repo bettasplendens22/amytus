@@ -92,7 +92,7 @@ pub trait MobileEvents: Send + Sync {
         timestamp: u64,
     );
     fn on_message_state(&self, contact_id: u64, message_id: String, state: String);
-    fn on_safety_number(&self, contact_id: u64, digits: String, verified: bool);
+    fn on_safety_number(&self, contact_id: u64, digits: String, verified: bool, epoch: u64);
     fn on_contact_removed(&self, contact_id: u64);
     fn on_ttl_changed(&self, contact_id: u64, seconds: u32);
     fn on_message_expired(&self, contact_id: u64, message_id: String);
@@ -130,8 +130,8 @@ impl MessengerEvents for EventBridge {
     fn on_message_state(&self, contact_id: u64, message_id: String, state: String) {
         self.0.on_message_state(contact_id, message_id, state);
     }
-    fn on_safety_number(&self, contact_id: u64, digits: String, verified: bool) {
-        self.0.on_safety_number(contact_id, digits, verified);
+    fn on_safety_number(&self, contact_id: u64, digits: String, verified: bool, epoch: u64) {
+        self.0.on_safety_number(contact_id, digits, verified, epoch);
     }
     fn on_contact_removed(&self, contact_id: u64) {
         self.0.on_contact_removed(contact_id);

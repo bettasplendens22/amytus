@@ -135,8 +135,8 @@ struct Recorder {
     history: Mutex<Vec<(u64, bool, String)>>,
     /// (contact_id, message_id_hex, state) from on_message_state.
     states: Mutex<Vec<(u64, String, String)>>,
-    /// (contact_id, digits, verified) from on_safety_number.
-    safety: Mutex<Vec<(u64, String, bool)>>,
+    /// (contact_id, digits, verified, epoch) from on_safety_number.
+    safety: Mutex<Vec<(u64, String, bool, u64)>>,
     /// contact ids from on_contact_removed.
     removed: Mutex<Vec<u64>>,
     /// (contact_id, seconds) from on_ttl_changed.
@@ -182,11 +182,11 @@ impl MessengerEvents for Recorder {
             .expect("lock")
             .push((contact_id, message_id, state));
     }
-    fn on_safety_number(&self, contact_id: u64, digits: String, verified: bool) {
+    fn on_safety_number(&self, contact_id: u64, digits: String, verified: bool, epoch: u64) {
         self.safety
             .lock()
             .expect("lock")
-            .push((contact_id, digits, verified));
+            .push((contact_id, digits, verified, epoch));
     }
     fn on_contact_removed(&self, contact_id: u64) {
         self.removed.lock().expect("lock").push(contact_id);
@@ -870,7 +870,7 @@ fn safety_numbers_match_on_both_sides() {
             .lock()
             .expect("lock")
             .iter()
-            .any(|(_, _, verified)| *verified)
+            .any(|(_, _, verified, _)| *verified)
     });
 
     alice.shutdown();
@@ -1242,6 +1242,14 @@ fn requested_rekey_moves_both_sides_to_epoch_one() {
         rec_b.epochs.lock().expect("lock").as_slice(),
         &[(alice_id, 1)]
     );
+    alice.get_safety_number(bob_id).expect("request");
+    bob.get_safety_number(alice_id).expect("request");
+    wait_until("both safety answers", || {
+        !rec_a.safety.lock().expect("lock").is_empty()
+            && !rec_b.safety.lock().expect("lock").is_empty()
+    });
+    assert_eq!(rec_a.safety.lock().expect("lock")[0].3, 1);
+    assert_eq!(rec_b.safety.lock().expect("lock")[0].3, 1);
     let errors_a = rec_a.errors.lock().expect("lock").clone();
     let errors_b = rec_b.errors.lock().expect("lock").clone();
     assert!(errors_a.is_empty(), "alice errors: {errors_a:?}");

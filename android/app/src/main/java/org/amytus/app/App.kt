@@ -523,6 +523,15 @@ private fun ChatScreen(state: UiState, viewModel: MessengerViewModel) {
                                 "you already trust. If they match, you are talking to " +
                                 "the right person.",
                         )
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            "Key epoch: ${state.safetyEpoch}",
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                        Caption(
+                            "Outer-layer keys are renewed periodically; each renewal " +
+                                "adds one.",
+                        )
                     }
                 },
                 confirmButton = {

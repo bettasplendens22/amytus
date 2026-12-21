@@ -35,6 +35,7 @@ export component MainWindow inherits Window {
 
     in property <string> safety-digits: "";
     in property <bool> safety-verified: false;
+    in property <int> safety-epoch: 0;
     in-out property <bool> show-safety: false;
     in-out property <bool> show-rename: false;
     in-out property <bool> confirm-delete: false;
@@ -452,6 +453,20 @@ export component MainWindow inherits Window {
             }
             Text {
                 text: "Compare these 12 groups with your contact over a channel you already trust (a call, in person). If they match, you are talking to the right person.";
+                color: #8b93a1;
+                font-size: 12px;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+                width: 560px;
+            }
+            Text {
+                text: "Key epoch: " + root.safety-epoch;
+                color: #e5e7eb;
+                font-size: 12px;
+                horizontal-alignment: center;
+            }
+            Text {
+                text: "Outer-layer keys are renewed periodically; each renewal adds one.";
                 color: #8b93a1;
                 font-size: 12px;
                 horizontal-alignment: center;

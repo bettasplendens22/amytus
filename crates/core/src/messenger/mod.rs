@@ -301,9 +301,11 @@ pub trait MessengerEvents: Send + Sync + 'static {
     /// Answer to `get_safety_number` / follow-up to `set_verified`: the
     /// 60-digit safety number (12 space-separated groups) for this contact
     /// and whether the user marked it verified. Compare the digits with the
-    /// contact over a channel you already trust.
-    fn on_safety_number(&self, contact_id: u64, digits: String, verified: bool) {
-        let _ = (contact_id, digits, verified);
+    /// contact over a channel you already trust. `epoch` is the session's
+    /// current outer-layer key epoch: 0 when there is no session or it has
+    /// not been re-keyed yet.
+    fn on_safety_number(&self, contact_id: u64, digits: String, verified: bool, epoch: u64) {
+        let _ = (contact_id, digits, verified, epoch);
     }
     /// A contact (and its history) was deleted.
     fn on_contact_removed(&self, contact_id: u64) {
@@ -1221,8 +1223,9 @@ impl<T: MixnetTransport> Engine<T> {
             &peer_ed,
             &contact.curve_identity,
         );
+        let epoch = contact.session.as_ref().map_or(0, |s| s.epoch());
         self.events
-            .on_safety_number(contact_id, digits, contact.verified);
+            .on_safety_number(contact_id, digits, contact.verified, epoch);
     }
 
     fn handle_set_verified(&mut self, contact_id: u64, verified: bool) {

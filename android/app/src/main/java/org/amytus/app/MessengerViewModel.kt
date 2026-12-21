@@ -52,6 +52,8 @@ data class UiState(
     val drafts: Map<ULong, String> = emptyMap(),
     val safetyDigits: String = "",
     val safetyVerified: Boolean = false,
+    /** Outer-layer key epoch of the session shown in the safety dialog. */
+    val safetyEpoch: ULong = 0uL,
     val showSafety: Boolean = false,
     /** Message ids whose send FAILED — rendered ✗. */
     val failedIds: Set<String> = emptySet(),
@@ -347,10 +349,15 @@ class MessengerViewModel(application: Application) :
         }
     }
 
-    override fun onSafetyNumber(contactId: ULong, digits: String, verified: Boolean) {
+    override fun onSafetyNumber(contactId: ULong, digits: String, verified: Boolean, epoch: ULong) {
         _state.update {
             if (it.selected == contactId) {
-                it.copy(safetyDigits = digits, safetyVerified = verified, showSafety = true)
+                it.copy(
+                    safetyDigits = digits,
+                    safetyVerified = verified,
+                    safetyEpoch = epoch,
+                    showSafety = true,
+                )
             } else {
                 it
             }

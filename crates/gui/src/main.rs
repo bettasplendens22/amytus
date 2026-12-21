@@ -294,11 +294,12 @@ impl MessengerEvents for UiEvents {
         });
     }
 
-    fn on_safety_number(&self, contact_id: u64, digits: String, verified: bool) {
+    fn on_safety_number(&self, contact_id: u64, digits: String, verified: bool, epoch: u64) {
         self.on_ui(move |window, state| {
             if state.selected == Some(contact_id) {
                 window.set_safety_digits(digits.into());
                 window.set_safety_verified(verified);
+                window.set_safety_epoch(i32::try_from(epoch).unwrap_or(i32::MAX));
                 window.set_show_safety(true);
             }
         });
