@@ -144,6 +144,8 @@ struct Recorder {
     /// (contact_id, message_id_hex) from on_message_expired.
     expired: Mutex<Vec<(u64, String)>>,
     persist: Mutex<Option<bool>>,
+    /// (contact_id, epoch) from on_session_rekeyed.
+    epochs: Mutex<Vec<(u64, u64)>>,
     errors: Mutex<Vec<String>>,
 }
 
@@ -200,6 +202,9 @@ impl MessengerEvents for Recorder {
     }
     fn on_persistence_changed(&self, enabled: bool) {
         *self.persist.lock().expect("lock") = Some(enabled);
+    }
+    fn on_session_rekeyed(&self, contact_id: u64, epoch: u64) {
+        self.epochs.lock().expect("lock").push((contact_id, epoch));
     }
     fn on_error(&self, context: String) {
         self.errors.lock().expect("lock").push(context);
@@ -1175,6 +1180,186 @@ fn simultaneous_first_messages_converge_on_one_session() {
             contacts.iter().all(|c| c.0 == contacts[0].0),
             "glare must not create a duplicate contact"
         );
+    }
+
+    alice.shutdown();
+    bob.shutdown();
+}
+
+/// Whether the recorder saw the conversation move to `epoch`.
+fn reached_epoch(rec: &Recorder, epoch: u64) -> bool {
+    rec.epochs
+        .lock()
+        .expect("lock")
+        .iter()
+        .any(|e| e.1 == epoch)
+}
+
+/// Sends one text each way and waits until both arrived exactly once.
+fn exchange_texts(
+    alice: &Messenger,
+    bob: &Messenger,
+    rec_a: &Recorder,
+    rec_b: &Recorder,
+    bob_id: u64,
+    alice_id: u64,
+    tag: &str,
+) {
+    let to_bob = format!("{tag}-to-bob");
+    let to_alice = format!("{tag}-to-alice");
+    alice
+        .send_text(bob_id, to_bob.clone())
+        .expect("send to bob");
+    bob.send_text(alice_id, to_alice.clone())
+        .expect("send to alice");
+    // Generous: on a lossy link a text may need a retransmission or two.
+    wait_until_for(180, "a text arrived each way", || {
+        count_of(rec_b, &to_bob) == 1 && count_of(rec_a, &to_alice) == 1
+    });
+}
+
+/// Outer-layer re-keying on request: only the side whose turn it is acts,
+/// both sides move to epoch 1 exactly once, and traffic keeps flowing on
+/// the new keys.
+#[test]
+fn requested_rekey_moves_both_sides_to_epoch_one() {
+    let (alice, bob, rec_a, rec_b, bob_id, _ta, _tb) = establish_pair("rekey-request", 0, false);
+    let alice_id = rec_b.contacts.lock().expect("lock")[0].0;
+    exchange_texts(&alice, &bob, &rec_a, &rec_b, bob_id, alice_id, "before");
+
+    alice.request_rekey(bob_id).expect("request");
+    bob.request_rekey(alice_id).expect("request");
+    wait_until_for(30, "both sides at epoch 1", || {
+        reached_epoch(&rec_a, 1) && reached_epoch(&rec_b, 1)
+    });
+    exchange_texts(&alice, &bob, &rec_a, &rec_b, bob_id, alice_id, "after");
+
+    assert_eq!(
+        rec_a.epochs.lock().expect("lock").as_slice(),
+        &[(bob_id, 1)]
+    );
+    assert_eq!(
+        rec_b.epochs.lock().expect("lock").as_slice(),
+        &[(alice_id, 1)]
+    );
+    let errors_a = rec_a.errors.lock().expect("lock").clone();
+    let errors_b = rec_b.errors.lock().expect("lock").clone();
+    assert!(errors_a.is_empty(), "alice errors: {errors_a:?}");
+    assert!(errors_b.is_empty(), "bob errors: {errors_b:?}");
+
+    alice.shutdown();
+    bob.shutdown();
+}
+
+/// Every 2nd record on alice's uplink vanishes: whichever re-key message
+/// is lost (offer, answer or completion notice) is re-sent on the retry
+/// schedule, and both sides still reach epoch 1.
+#[test]
+fn rekey_survives_a_lossy_link() {
+    let (alice, bob, rec_a, rec_b, bob_id, _ta, _tb) = establish_pair("rekey-lossy", 2, false);
+    let alice_id = rec_b.contacts.lock().expect("lock")[0].0;
+    // A request is ignored while alice's handshake is unconfirmed: let
+    // bob's first ack land.
+    std::thread::sleep(Duration::from_secs(1));
+
+    alice.request_rekey(bob_id).expect("request");
+    bob.request_rekey(alice_id).expect("request");
+    // 10 s tick, re-sends after 20 s and then 60 s.
+    wait_until_for(240, "both sides at epoch 1 despite the losses", || {
+        reached_epoch(&rec_a, 1) && reached_epoch(&rec_b, 1)
+    });
+    exchange_texts(&alice, &bob, &rec_a, &rec_b, bob_id, alice_id, "lossy");
+
+    alice.shutdown();
+    bob.shutdown();
+}
+
+/// The epoch and its keys are persisted: after both sides restart on
+/// their stores, the next re-key starts from epoch 1 and reaches epoch 2.
+#[test]
+fn epoch_survives_restart() {
+    let (alice, bob, rec_a, rec_b, bob_id, tmp_a, tmp_b) =
+        establish_pair("rekey-restart", 0, false);
+    let alice_id = rec_b.contacts.lock().expect("lock")[0].0;
+    alice.set_persistence(true).expect("alice persist");
+    bob.set_persistence(true).expect("bob persist");
+    wait_until("both persistent", || {
+        *rec_a.persist.lock().expect("lock") == Some(true)
+            && *rec_b.persist.lock().expect("lock") == Some(true)
+    });
+
+    alice.request_rekey(bob_id).expect("request");
+    bob.request_rekey(alice_id).expect("request");
+    wait_until_for(30, "both sides at epoch 1", || {
+        reached_epoch(&rec_a, 1) && reached_epoch(&rec_b, 1)
+    });
+    // Both directions on the new keys: the switch is confirmed everywhere.
+    exchange_texts(&alice, &bob, &rec_a, &rec_b, bob_id, alice_id, "epoch1");
+    alice.shutdown();
+    bob.shutdown();
+
+    // ── Restart both on the same stores ───────────────────────────────────
+    let (transport_a, transport_b) = transport_pair();
+    let rec_a2 = Arc::new(Recorder::default());
+    let rec_b2 = Arc::new(Recorder::default());
+    let alice2 = Messenger::start_with_transport(config(&tmp_a), rec_a2.clone(), transport_a)
+        .expect("alice restart");
+    let bob2 = Messenger::start_with_transport(config(&tmp_b), rec_b2.clone(), transport_b)
+        .expect("bob restart");
+    wait_until("both restored", || {
+        !rec_a2.contacts.lock().expect("lock").is_empty()
+            && !rec_b2.contacts.lock().expect("lock").is_empty()
+    });
+    let bob_id2 = rec_a2.contacts.lock().expect("lock")[0].0;
+    let alice_id2 = rec_b2.contacts.lock().expect("lock")[0].0;
+
+    // Epoch 2 is the other side's turn; only a persisted epoch 1 gets there.
+    alice2.request_rekey(bob_id2).expect("request");
+    bob2.request_rekey(alice_id2).expect("request");
+    wait_until_for(30, "both sides at epoch 2", || {
+        reached_epoch(&rec_a2, 2) && reached_epoch(&rec_b2, 2)
+    });
+    assert!(!reached_epoch(&rec_a2, 1), "alice must not repeat epoch 1");
+    assert!(!reached_epoch(&rec_b2, 1), "bob must not repeat epoch 1");
+    exchange_texts(
+        &alice2, &bob2, &rec_a2, &rec_b2, bob_id2, alice_id2, "epoch2",
+    );
+
+    alice2.shutdown();
+    bob2.shutdown();
+}
+
+/// A re-key in the middle of a burst whose records arrive shuffled: texts
+/// sealed under the old keys and under the new ones interleave in flight,
+/// and every one of them still arrives exactly once.
+#[test]
+fn text_burst_across_a_rekey_survives_reordering() {
+    let (alice, bob, rec_a, rec_b, bob_id, _ta, _tb) = establish_pair("rekey-shuffle", 0, true);
+    let alice_id = rec_b.contacts.lock().expect("lock")[0].0;
+    let texts: Vec<String> = (0..20).map(|i| format!("burst{i}")).collect();
+    // A request is ignored while alice's handshake is unconfirmed: let
+    // bob's first ack land.
+    std::thread::sleep(Duration::from_secs(1));
+
+    for text in &texts[..10] {
+        alice.send_text(bob_id, text.clone()).expect("send");
+    }
+    alice.request_rekey(bob_id).expect("request");
+    bob.request_rekey(alice_id).expect("request");
+    for text in &texts[10..] {
+        alice.send_text(bob_id, text.clone()).expect("send");
+    }
+
+    wait_until_for(120, "bob received every text of the burst", || {
+        texts.iter().all(|text| count_of(&rec_b, text) >= 1)
+    });
+    wait_until_for(60, "both sides at epoch 1", || {
+        reached_epoch(&rec_a, 1) && reached_epoch(&rec_b, 1)
+    });
+    // Let any retransmission still in flight land before counting.
+    std::thread::sleep(Duration::from_secs(2));
+    for text in &texts {
+        assert_eq!(count_of(&rec_b, text), 1, "{text} must arrive exactly once");
     }
 
     alice.shutdown();

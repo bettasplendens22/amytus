@@ -459,9 +459,11 @@ impl EstablishedSession {
     fn promote_next(&mut self) {
         match std::mem::replace(&mut self.slot, Slot::Empty) {
             Slot::Next(next) => {
-                let PendingNext { layer, epoch, .. } = *next;
+                // Copied out through a wiped buffer, so that the boxed
+                // layer drops in place and erases its keys on the heap.
+                let layer = OuterLayer::import(&Zeroizing::new(next.layer.export()));
                 self.slot = Slot::Previous(std::mem::replace(&mut self.outer, layer));
-                self.epoch = epoch;
+                self.epoch = next.epoch;
                 self.confirmed = true;
             }
             other => self.slot = other,
@@ -610,6 +612,12 @@ impl EstablishedSession {
     /// answered the peer's and wait for it to switch.
     pub fn rekey_in_progress(&self) -> bool {
         self.offer.is_some() || matches!(self.slot, Slot::Next(_))
+    }
+
+    /// Whether our own offer for the next epoch is outstanding (sent or
+    /// not, and not yet answered).
+    pub fn offer_pending(&self) -> bool {
+        self.offer.is_some()
     }
 
     /// Whether we switched keys and have not yet seen the peer seal under

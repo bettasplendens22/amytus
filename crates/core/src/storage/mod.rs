@@ -118,6 +118,9 @@ pub enum StorageError {
     Corrupt,
     /// Sealing a value failed.
     Seal,
+    /// A stored record uses a format version this build does not know
+    /// (written by a newer version).
+    UnsupportedVersion,
 }
 
 impl fmt::Display for StorageError {
@@ -129,6 +132,7 @@ impl fmt::Display for StorageError {
             Self::WrongPassphrase => f.write_str("wrong passphrase for this store"),
             Self::Corrupt => f.write_str("stored value failed authentication"),
             Self::Seal => f.write_str("sealing a value failed"),
+            Self::UnsupportedVersion => f.write_str("stored record is from a newer version"),
         }
     }
 }

@@ -53,7 +53,8 @@ protocol on top of a mixnet, and where the hard edges are.
   network's cover traffic (nym-sdk defaults; not measured independently
   here — see the security model).
 - **Post-quantum hybrid handshake** — X25519 + ML-KEM-768 (FIPS 203)
-  wrapped around vodozemac's audited Double Ratchet.
+  wrapped around vodozemac's audited Double Ratchet, plus an experimental
+  periodic ML-KEM re-keying of the outer layer.
 - **Ephemeral by default** — nothing is written to disk unless you opt in;
   each launch starts with a fresh identity. Persistence (Argon2id →
   XChaCha20-Poly1305) is an explicit, reversible switch.
@@ -230,8 +231,10 @@ cover the authenticated key); what remains is written down in
 
 Stated limits: it does not protect against a compromised device or anyone
 with access to the unlocked device; long-term traffic correlation is
-bounded, not eliminated; and only the handshake is post-quantum — Signal
-has since added a post-quantum ratchet, amytus has not. Vulnerability
+bounded, not eliminated; and after the handshake, post-quantum protection
+comes only from an experimental per-epoch re-keying of the outer layer —
+coarser than the per-message post-quantum ratchet Signal has since added,
+and against a passive adversary only. Vulnerability
 reports: [`SECURITY.md`](SECURITY.md).
 
 ## Architecture

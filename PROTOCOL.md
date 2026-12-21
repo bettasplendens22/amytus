@@ -62,10 +62,107 @@ Initiator A, holding B's bundle:
 
 **Guarantee (honest scope):** every record is wrapped in the outer AEAD, so a
 quantum adversary who breaks all X25519 terms of Olm's 3DH and DH ratchet
-still faces ML-KEM-768 on the recorded traffic. PQ protection covers the
-session establishment (PQXDH-class, same scope THREAT_MODEL.md §3 declares);
-the outer keys are static per session in v1 — no PQ ratcheting. Classical
+still faces ML-KEM-768 on the recorded traffic. PQ protection of the session
+establishment is PQXDH-class (same scope THREAT_MODEL.md §3 declares). The
+outer keys are not static for the whole session: they are re-keyed in
+epochs with fresh ML-KEM-768 exchanges (§3b), which extends PQ protection
+per epoch, not per message, and only against a passive adversary. Classical
 FS/PCS come from Olm's Double Ratchet, untouched beneath the outer layer.
+
+## 3b. Outer-layer re-keying (experimental)
+
+The directional keys of §3 step 5 are **epoch 0**. The session then moves
+to new outer keys in numbered epochs, each established by a fresh
+ML-KEM-768 exchange carried by three application kinds (9–11, §5). They
+travel as ordinary session records — sealed by Olm, wrapped by the outer
+layer, padded to the fixed 2048-byte record — so nothing new appears on
+the wire: no epoch numbers, no key IDs. The handshake derivation (§3) is
+unchanged.
+
+- **Turn rule.** Epochs alternate initiator: the party with the byte-wise
+  smaller Curve25519 identity key initiates odd epochs, the other party
+  even epochs. At most one re-key is in progress per session. A re-key
+  message for any epoch other than current + 1, or from the party whose
+  turn it is not, is ignored.
+- **Flow** (initiator I, responder R, current keys `K`, next keys `K'`):
+  1. I generates a fresh ML-KEM-768 key pair, keeps it as its 64-byte
+     seed, and sends `REKEY_EK(epoch, ek)` under `K`.
+  2. R checks `ek` (FIPS 203 encapsulation-key check; an invalid key is
+     ignored), encapsulates with fresh randomness, derives `K'`, and
+     replies `REKEY_CT(epoch, ct)` still under `K`. From then on R opens
+     records under `K` or `K'` but keeps sealing under `K`.
+  3. I decapsulates, derives the same `K'`, erases the seed, switches to
+     `K'` at once and sends `REKEY_DONE(epoch)` under `K'`.
+  4. R switches to `K'` when the first record under `K'` opens, and
+     echoes `REKEY_DONE(epoch)` under `K'` so that I sees the switch at
+     once. I never echoes, so the exchange ends there.
+
+  Rule: nobody seals under a key before knowing the peer can open it.
+- **Derivation** (HKDF-SHA-256). The fresh secret `ss` is mixed with both
+  current keys rather than replacing them:
+
+  ```
+  K_lo  = current key the smaller-identity party seals with
+  K_hi  = current key of the other direction
+  prk   = HKDF-Extract(salt = K_lo ‖ K_hi, ikm = ss)
+  ctx   = epoch (u64 BE) ‖ SHA-256(ek) ‖ SHA-256(ct)
+  K_lo' = HKDF-Expand(prk, "am-v1/pq-rekey/lo" ‖ ctx, 32)
+  K_hi' = HKDF-Expand(prk, "am-v1/pq-rekey/hi" ‖ ctx, 32)
+  ```
+
+  Mixing means a weak or failed KEM step cannot leave the session worse
+  off than its current keys; the two labels keep the directions apart;
+  the epoch and the transcript hashes bind the new keys to this one
+  exchange. `ss` is zeroized after the derivation; equal identities are
+  rejected.
+- **Old keys.** After a switch, each side keeps the previous epoch's keys
+  for opening only, for records still in flight, and erases them 60 s
+  after it has seen the peer use the new keys (at once after a restart).
+  A party does not offer the next epoch while it still holds previous
+  keys. A session never holds more
+  than two opening key pairs (the current one plus either the previous or
+  the pending next one), so trial dispatch (§5) costs at most two AEAD
+  attempts per session — two only while a re-key is unfinished or in its
+  grace window.
+- **One encapsulation key per epoch.** An unanswered offer is repeated
+  unchanged, never regenerated. R's first answer for an epoch is final:
+  a repeated offer with the same `ek` gets the same `ct`, a different
+  `ek` for that epoch gets no answer. Under loss and duplication,
+  `(ek, ct, K')` stays unique per epoch.
+- **Reliability.** The three kinds are not acknowledged individually;
+  each step is implicitly confirmed by the next. `REKEY_EK` and
+  `REKEY_DONE` are re-sent on the retransmission schedule of §5 (20 s,
+  1 min, 3 min, 10 min, 30 min); a repeated offer is answered with the
+  same `REKEY_CT`. An offer still unanswered after the last retry is
+  paused for 7 days — the peer presumably runs a version without
+  re-keying, which drops unknown kinds (§5) — and the session continues
+  on its current keys; after the pause the same offer goes out again only
+  once the cadence below is met anew. Replayed records are rejected by Olm (the message
+  key is already consumed).
+- **Cadence.** The party whose turn it is starts a re-key after 50 texts
+  (sent plus received) since the last epoch change, or after 24 hours if
+  there was any traffic, whichever comes first. An idle conversation
+  produces no re-key traffic. Cost: four extra records per epoch (offer,
+  answer, notice and its echo), plus retries on a lossy path.
+- **Persistence and replacement.** In persistent mode, every re-key
+  state change is written to the store before the message that depends
+  on it is sent, so a crash cannot leave the two sides on different keys.
+  Stored sessions carry the re-key state (contacts blob version 5;
+  earlier versions load at epoch 0). A new handshake (session
+  replacement) starts again at epoch 0.
+- **Scope.** The granularity is the epoch, not the message: within an
+  epoch the outer keys are static. Against a passive adversary, records
+  of an epoch whose keys have been erased are no longer opened by a later
+  compromise of the outer keys, and an adversary who copied the outer
+  keys once loses them at the next completed epoch. Authentication stays
+  classical (Olm, Ed25519, X25519), so an active quantum adversary is out
+  of scope, as for the handshake. An adversary holding the full device
+  state at the moment of a re-key — including the Olm state needed to
+  read the re-key messages — is not locked out by it. The long-term
+  `PQK` still protects only the handshake. The design is deliberately
+  simpler than per-message post-quantum ratchets such as Signal's SPQR
+  (Triple Ratchet, 2025) or Apple's PQ3, and its guarantees are weaker
+  and coarser. It has not been formally verified or externally audited.
 
 ## 4. Message flow
 
@@ -85,7 +182,8 @@ FS/PCS come from Olm's Double Ratchet, untouched beneath the outer layer.
 - **Session record**: `nonce (24) ‖ outer-AEAD(Olm message)`.
 - **No cleartext type bytes, no key IDs, no version fields.** Receivers
   dispatch by trial processing: try known-session outer keys at the session-
-  record layout first; on failure, parse as init record. Bounded cost in a
+  record layout first (at most two key pairs per session, §3b); on failure,
+  parse as init record. Bounded cost in a
   1:1 messenger; the wire stays metadata-free.
 - The wire parser and the init-record parser are the two mandatory
   `cargo-fuzz` targets.
@@ -101,6 +199,9 @@ FS/PCS come from Olm's Double Ratchet, untouched beneath the outer layer.
   | 4 | TEXT_V2 | msg_id(8) ‖ utf8 | ack-able text |
   | 5–7 | *reserved* | — | not assigned; dropped under the unknown-kind rule |
   | 8 | TTL_UPDATE | seconds(4) | disappearing-messages TTL for the conversation (0 = off); applies to messages sent afterwards; peer-side deletion is BEST-EFFORT by declared design |
+  | 9 | REKEY_EK | epoch(8, u64 BE) ‖ ML-KEM-768 encapsulation key(1184) | re-key offer, sealed under the current keys (§3b) |
+  | 10 | REKEY_CT | epoch(8, u64 BE) ‖ ML-KEM-768 ciphertext(1088) | re-key answer, sealed under the current keys (§3b) |
+  | 11 | REKEY_DONE | epoch(8, u64 BE) | first record sealed under the new keys; echoed once by the responder (§3b) |
 
   **Unknown kinds are dropped silently** — a mandatory forward-compat rule
   so mixed-version chats degrade instead of erroring. Message ids are 8
@@ -142,7 +243,7 @@ FS/PCS come from Olm's Double Ratchet, untouched beneath the outer layer.
   audio decoders, and a multi-record transfer is an observable volume
   pattern. Every conversation is a stream of single, independent records.
 - **Payload budgets (facade-enforced).** The record size caps the
-  inner plaintext: ≈2004 B for session records, ≈916 B for the init record
+  inner plaintext: 2006 B for session records, 918 B for the init record
   (its inner budget additionally carries Olm PreKey framing plus the slim
   intro — reply address + Ed25519 identity). The facade therefore enforces
   explicit text limits with a clear error: 1600 bytes per message, 400 bytes
@@ -174,7 +275,9 @@ resets whenever a re-handshake carries a different Ed identity.
 2. **Outer layer**: known-answer tests for the HKDF derivations; ML-KEM-768
    correctness via the `ml-kem` crate's upstream Wycheproof vectors
    (FIPS 203); mix-and-match rejection (wrong identity binding must fail);
-   directional-key isolation.
+   directional-key isolation; known-answer and binding tests for the
+   re-key derivation (epoch, `ek`, `ct`, secret and current keys each
+   change the result).
 3. **Property tests**: FS preserved through the wrap (compromise of current
    Olm state ⇏ decrypt of prior records); out-of-order delivery; replayed
    init records must not create duplicate sessions.
@@ -182,7 +285,8 @@ resets whenever a re-handshake carries a different Ed identity.
    arbitrary input, in CI.
 5. **Zeroization** (enforced by code review; there is no automated check):
    `SS` is held in `Zeroizing` so every return path wipes it; outer keys,
-   the ML-KEM seed and the store key are `ZeroizeOnDrop` wrappers; pickle
+   the ML-KEM seed and the store key are `ZeroizeOnDrop` wrappers, and the
+   re-key offer seed is held in `Zeroizing`; pickle
    subkeys, seeds-in-transit, session-export blobs and the passphrase are
    wiped after use; ml-kem's `zeroize` feature is enabled. Enforcement is
    code review, and OS paging can still copy secrets out of the process —

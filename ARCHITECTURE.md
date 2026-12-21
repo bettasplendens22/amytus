@@ -48,9 +48,19 @@ deployment and formal analysis. Groups (which would push toward MLS) were
 explicitly scoped out of v1. On top of it, the session handshake is hybrid
 X25519 + ML-KEM-768 (the PQXDH pattern): recorded traffic stays
 confidential against a future quantum adversary. The ratchet's *ongoing*
-DH steps remain classical — the limitation Signal's PQXDH had before
-Signal added a post-quantum ratchet — and that is stated in the security
-model rather than papered over.
+DH steps remain classical. To narrow that gap without touching Olm, the
+outer layer is re-keyed in epochs with fresh ML-KEM-768 exchanges
+(experimental; PROTOCOL.md §3b): coarse, per-epoch post-quantum forward
+secrecy and recovery for the outer layer against a passive adversary —
+deliberately simpler, and weaker, than a per-message post-quantum ratchet
+such as Signal's SPQR. Both limits are stated in the security model
+rather than papered over.
+
+The re-key derivation is `OuterLayer::rekey` in `crypto/outer.rs`; the
+epoch state machine (turn rule, offer/answer/switch, key retention,
+export) is in `crypto/session.rs`; the messenger engine decides when an
+epoch starts, retransmits the steps and persists the state before
+sending.
 
 ### D7 → D7b — A hand-rolled ratchet, reconsidered; libsignal evaluated and rejected
 
@@ -172,9 +182,10 @@ dialog.
 
 ## Roadmap
 
-- **A post-quantum ratchet.** Today only the handshake is post-quantum;
-  periodically re-keying the outer layer with fresh ML-KEM exchanges would
-  extend that to the whole session.
+- **Outer-layer re-keying follow-ups.** Periodic re-keying with fresh
+  ML-KEM exchanges is implemented and experimental. Possible next steps:
+  a formal model of the re-key exchange (e.g. in ProVerif), and showing
+  the current epoch in the UI.
 - **Measuring cover traffic.** The client inherits nym-sdk's defaults; the
   actual real-to-cover ratio has not been measured here.
 

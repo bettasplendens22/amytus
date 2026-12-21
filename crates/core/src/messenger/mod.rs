@@ -46,11 +46,11 @@ use std::sync::Arc;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::crypto::bundle::{BUNDLE_LEN, ContactBundle};
+use crate::crypto::bundle::{BUNDLE_LEN, ContactBundle, MLKEM768_PUBLIC_KEY_LEN};
 use crate::crypto::handshake;
 use crate::crypto::identity::Identity;
-use crate::crypto::session::EstablishedSession;
-use crate::protocol::envelope::RECORD_LEN;
+use crate::crypto::session::{EstablishedSession, OpenedUnder, initiates_epoch};
+use crate::protocol::envelope::{KEM_CIPHERTEXT_LEN, RECORD_LEN};
 use crate::storage::{EncryptedStore, StorageError};
 use crate::transport::nym::{NetworkSelection, NymTransport};
 use crate::transport::{Incoming, MixnetAddress, MixnetTransport};
@@ -95,6 +95,12 @@ const APP_KIND_ACK: u8 = 3;
 const APP_KIND_TEXT_V2: u8 = 4; // msg_id (8) ‖ utf8
 // 5, 6, 7 — reserved, not assigned: they fall under the unknown-kind rule.
 const APP_KIND_TTL_UPDATE: u8 = 8;
+// Outer-layer re-keying (exact body lengths; never acked, shown or stored).
+const APP_KIND_REKEY_EK: u8 = 9; // epoch (8) ‖ ML-KEM-768 encapsulation key (1184)
+const APP_KIND_REKEY_CT: u8 = 10; // epoch (8) ‖ ML-KEM-768 ciphertext (1088)
+const APP_KIND_REKEY_DONE: u8 = 11; // epoch (8); the responder echoes it
+/// Big-endian `u64` epoch at the start of every re-key body.
+const REKEY_EPOCH_LEN: usize = 8;
 
 /// Store key for the blocklist (curve identities of deleted-and-blocked
 /// contacts).
@@ -111,9 +117,14 @@ const MSG_ID_LEN: usize = 8;
 /// flags were confirmed against the Curve25519-bound safety number; flags
 /// from v2 blobs (Ed-only, spoofable digits) load as unverified. Contacts
 /// v4 appends the optional pending handshake init record ([`PendingInit`]).
+/// Contacts v5 appends the re-key counters and stores sessions in the
+/// epoch-aware export layout; sessions inside v1–v4 blobs use the earlier
+/// layout. A contacts blob opening with any other byte was written by a
+/// newer version and is refused instead of being misread.
 const BLOB_VERSION_2: u8 = 2;
 const BLOB_VERSION_3: u8 = 3;
 const BLOB_VERSION_4: u8 = 4;
+const BLOB_VERSION_5: u8 = 5;
 
 /// History entry kinds (storage v3). Only text exists; entries of any
 /// other kind are skipped on load.
@@ -139,6 +150,57 @@ fn retry_delay_secs(retries: usize) -> u64 {
         .get(retries)
         .copied()
         .unwrap_or(RETRY_DELAYS_SECS[RETRY_DELAYS_SECS.len() - 1])
+}
+
+/// Outer-layer re-keying: a new epoch is due after this many texts (sent
+/// plus received) since the last epoch change or session creation.
+const REKEY_AFTER_MESSAGES: u32 = 50;
+/// A new epoch is also due once this much time has passed since the last
+/// epoch change, provided at least one text was exchanged meanwhile.
+const REKEY_AFTER_SECS: u64 = 24 * 3600;
+/// How long the previous epoch's keys keep opening records still in flight
+/// once both sides use the new ones.
+const REKEY_GRACE_SECS: u64 = 60;
+/// After an offer went unanswered through the whole retry schedule (most
+/// likely a peer whose version drops unknown kinds), it is held back this
+/// long before the next round. The offer itself is kept.
+const REKEY_PROBE_HOLD_SECS: u64 = 7 * 24 * 3600;
+
+/// Whether a new re-key epoch is due, given the texts exchanged and the
+/// unix time of the last epoch change. A clock going backwards counts as
+/// no time passed.
+fn rekey_due(messages: u32, since: u64, now: u64) -> bool {
+    messages >= REKEY_AFTER_MESSAGES
+        || (messages > 0 && now.saturating_sub(since) >= REKEY_AFTER_SECS)
+}
+
+/// What to do with a re-key message (our offer or our completion notice)
+/// that still waits for the peer's reaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RekeyResendAction {
+    /// Its retry delay has not passed yet.
+    Wait,
+    /// Send it again.
+    Resend,
+    /// The retry schedule is used up.
+    GiveUp,
+}
+
+/// Re-send decision on the [`RETRY_DELAYS_SECS`] schedule: `retries` re-sends
+/// so far, `elapsed_secs` since the last send.
+fn rekey_resend_action(retries: usize, elapsed_secs: u64) -> RekeyResendAction {
+    if elapsed_secs < retry_delay_secs(retries) {
+        RekeyResendAction::Wait
+    } else if retries >= RETRY_DELAYS_SECS.len() {
+        RekeyResendAction::GiveUp
+    } else {
+        RekeyResendAction::Resend
+    }
+}
+
+/// When the previous epoch's keys are dropped, counted from `now`.
+fn grace_deadline(now: std::time::Instant) -> std::time::Instant {
+    now + std::time::Duration::from_secs(REKEY_GRACE_SECS)
 }
 
 /// Persistent mode: own unacknowledged messages younger than this get a
@@ -261,6 +323,11 @@ pub trait MessengerEvents: Send + Sync + 'static {
     fn on_persistence_changed(&self, enabled: bool) {
         let _ = enabled;
     }
+    /// The conversation's outer-layer keys moved to a new epoch (`epoch`
+    /// counts the re-keys since the session was established).
+    fn on_session_rekeyed(&self, contact_id: u64, epoch: u64) {
+        let _ = (contact_id, epoch);
+    }
     /// Startup failed before the engine could run (wrong passphrase, store
     /// or network failure). The messenger thread has exited — the embedder
     /// should return to its unlock flow.
@@ -340,6 +407,7 @@ enum Command {
     },
     SetTtl(u64, u32),
     SetPersistence(bool),
+    RequestRekey(u64),
     Shutdown,
 }
 
@@ -450,6 +518,16 @@ impl Messenger {
     pub fn get_safety_number(&self, contact_id: u64) -> Result<(), MessengerError> {
         self.commands
             .send(Command::GetSafetyNumber(contact_id))
+            .map_err(|_| MessengerError::Closed)
+    }
+
+    /// Asks for an outer-layer re-key of this conversation now. Honoured
+    /// only when it is this side's turn to start the next epoch and no
+    /// re-key is under way; otherwise it has no effect. Completion arrives
+    /// via `on_session_rekeyed`.
+    pub fn request_rekey(&self, contact_id: u64) -> Result<(), MessengerError> {
+        self.commands
+            .send(Command::RequestRekey(contact_id))
             .map_err(|_| MessengerError::Closed)
     }
 
@@ -577,6 +655,140 @@ struct ContactState {
     ttl_seconds: u32,
     /// Set while a session WE initiated is unconfirmed (storage v4).
     pending_init: Option<PendingInit>,
+    /// Texts sent and received since the last epoch change or session
+    /// creation (storage v5).
+    rekey_messages: u32,
+    /// Unix seconds of the last epoch change or session creation
+    /// (storage v5).
+    rekey_since: u64,
+    /// Unix seconds before which our outstanding offer is not sent again;
+    /// 0 = no hold (storage v5).
+    rekey_hold_until: u64,
+    /// Re-send state of our outstanding offer or of our completion notice
+    /// (RAM only).
+    rekey_resend: Option<RekeyResend>,
+    /// When the previous epoch's keys are dropped (RAM only; unset while
+    /// the peer may still seal under them).
+    previous_keys_until: Option<std::time::Instant>,
+}
+
+/// Re-send state of the one re-key message we wait on per contact. For a
+/// completion notice, `retries` reaching the schedule length means the
+/// re-sends are exhausted and stay stopped: any later record of ours
+/// confirms the switch anyway.
+struct RekeyResend {
+    /// Re-sends so far (index into [`RETRY_DELAYS_SECS`]).
+    retries: usize,
+    last_sent: std::time::Instant,
+}
+
+/// What one maintenance pass does about a contact's re-keying.
+enum RekeyStep {
+    /// Nothing to send.
+    Idle,
+    /// The unanswered offer was held back; persist, send nothing.
+    Held,
+    /// Send (or create and send) our offer, then record `retries` re-sends.
+    Offer { retries: usize },
+    /// Send our completion notice, then record `retries` re-sends.
+    Done { retries: usize },
+}
+
+impl ContactState {
+    /// Fresh re-key bookkeeping for a session that was just created or
+    /// replaced (always at epoch 0).
+    fn reset_rekey(&mut self) {
+        self.rekey_messages = 0;
+        self.rekey_since = unix_now();
+        self.rekey_hold_until = 0;
+        self.rekey_resend = None;
+        self.previous_keys_until = None;
+    }
+
+    /// Whether this side may start the next epoch now: a confirmed session,
+    /// our turn, nothing under way, no hold, and the previous epoch's keys
+    /// already retired (a new exchange would cut their grace period short).
+    fn may_start_rekey(&self, own_ik: &[u8; IDENTITY_LEN], wall: u64) -> bool {
+        let Some(session) = self.session.as_ref() else {
+            return false;
+        };
+        self.pending_init.is_none()
+            && wall >= self.rekey_hold_until
+            && !session.rekey_in_progress()
+            && !session.awaiting_confirmation()
+            && !session.has_previous_keys()
+            && session
+                .epoch()
+                .checked_add(1)
+                .is_some_and(|next| initiates_epoch(next, own_ik, &self.curve_identity))
+    }
+
+    /// Decides this pass's re-key step. Only the give-up of an unanswered
+    /// offer changes state here (reported as [`RekeyStep::Held`]).
+    fn next_rekey_step(
+        &mut self,
+        own_ik: &[u8; IDENTITY_LEN],
+        now: std::time::Instant,
+        wall: u64,
+    ) -> RekeyStep {
+        let resend = self.rekey_resend.as_ref().map(|resend| {
+            let elapsed = now.saturating_duration_since(resend.last_sent);
+            (resend.retries, elapsed.as_secs())
+        });
+        let Some(session) = self.session.as_ref() else {
+            return RekeyStep::Idle;
+        };
+        if session.offer_pending() {
+            if wall < self.rekey_hold_until {
+                return RekeyStep::Idle;
+            }
+            return match resend {
+                // Not being re-sent (held back earlier, or a restart): the
+                // same offer goes out again once a re-key is due, so an
+                // idle conversation produces no re-key traffic.
+                None if rekey_due(self.rekey_messages, self.rekey_since, wall) => {
+                    RekeyStep::Offer { retries: 0 }
+                }
+                None => RekeyStep::Idle,
+                Some((retries, elapsed)) => match rekey_resend_action(retries, elapsed) {
+                    RekeyResendAction::Wait => RekeyStep::Idle,
+                    RekeyResendAction::Resend => RekeyStep::Offer {
+                        retries: retries + 1,
+                    },
+                    RekeyResendAction::GiveUp => {
+                        self.rekey_hold_until = wall.saturating_add(REKEY_PROBE_HOLD_SECS);
+                        self.rekey_resend = None;
+                        // The cadence starts over: activity after the hold
+                        // decides when the offer is tried again.
+                        self.rekey_messages = 0;
+                        self.rekey_since = wall;
+                        RekeyStep::Held
+                    }
+                },
+            };
+        }
+        if session.awaiting_confirmation() {
+            return match resend {
+                // Not started yet (e.g. after a restart): start it once.
+                None => RekeyStep::Done { retries: 0 },
+                // Exhausted: stays stopped.
+                Some((retries, _)) if retries >= RETRY_DELAYS_SECS.len() => RekeyStep::Idle,
+                Some((retries, elapsed)) => match rekey_resend_action(retries, elapsed) {
+                    RekeyResendAction::Resend => RekeyStep::Done {
+                        retries: retries + 1,
+                    },
+                    RekeyResendAction::Wait | RekeyResendAction::GiveUp => RekeyStep::Idle,
+                },
+            };
+        }
+        if self.may_start_rekey(own_ik, wall)
+            && rekey_due(self.rekey_messages, self.rekey_since, wall)
+        {
+            RekeyStep::Offer { retries: 0 }
+        } else {
+            RekeyStep::Idle
+        }
+    }
 }
 
 /// The handshake init record of a session we initiated, kept until the peer
@@ -797,6 +1009,9 @@ impl<T: MixnetTransport> Engine<T> {
                 }
                 Turn::Command(Some(Command::SetPersistence(enabled))) => {
                     self.handle_set_persistence(enabled);
+                }
+                Turn::Command(Some(Command::RequestRekey(contact_id))) => {
+                    self.handle_request_rekey(contact_id).await;
                 }
                 Turn::Incoming(Ok(incoming)) => self.handle_incoming(&incoming.payload).await,
                 Turn::Incoming(Err(e)) => {
@@ -1186,6 +1401,11 @@ impl<T: MixnetTransport> Engine<T> {
             verified: false,
             ttl_seconds: 0,
             pending_init: None,
+            rekey_messages: 0,
+            rekey_since: unix_now(),
+            rekey_hold_until: 0,
+            rekey_resend: None,
+            previous_keys_until: None,
         });
         if let Err(e) = self.persist_state() {
             self.events
@@ -1288,6 +1508,7 @@ impl<T: MixnetTransport> Engine<T> {
             match handshake::initiate(&mut self.identity, &bundle, &payload) {
                 Ok((session, record)) => {
                     self.contacts[index].session = Some(session);
+                    self.contacts[index].reset_rekey();
                     // Kept until the peer proves it holds the session: a
                     // lost init would otherwise strand the conversation.
                     self.contacts[index].pending_init = Some(PendingInit {
@@ -1302,6 +1523,10 @@ impl<T: MixnetTransport> Engine<T> {
                 }
             }
         };
+        if has_session {
+            let contact = &mut self.contacts[index];
+            contact.rekey_messages = contact.rekey_messages.saturating_add(1);
+        }
 
         let recipient = MixnetAddress::from_raw(self.contacts[index].address.clone());
         let accepted = match self.transport.send(&recipient, record).await {
@@ -1493,6 +1718,7 @@ impl<T: MixnetTransport> Engine<T> {
     /// expiry.
     async fn handle_tick(&mut self) {
         self.retransmit_due().await;
+        self.rekey_tick().await;
 
         // Disappearing messages: reap expired entries — RAM and
         // store — and tell the UIs which bubbles to drop.
@@ -1527,6 +1753,240 @@ impl<T: MixnetTransport> Engine<T> {
         }
     }
 
+    /// Re-key bookkeeping after a record opened on contact `index`'s
+    /// session under `under`.
+    fn note_opened_under(&mut self, index: usize, under: OpenedUnder) {
+        let contact = &mut self.contacts[index];
+        match under {
+            OpenedUnder::Promoted => {
+                // We answered the peer's offer and the peer now seals under
+                // the new keys: we switched too.
+                contact.rekey_messages = 0;
+                contact.rekey_since = unix_now();
+                contact.previous_keys_until = Some(grace_deadline(std::time::Instant::now()));
+                let epoch = contact.session.as_ref().map_or(0, |s| s.epoch());
+                let contact_id = contact.id;
+                self.events.on_session_rekeyed(contact_id, epoch);
+            }
+            OpenedUnder::Confirmed => {
+                // The peer switched to the keys we moved to: our completion
+                // notice arrived (or something later did).
+                contact.rekey_resend = None;
+                if contact
+                    .session
+                    .as_ref()
+                    .is_some_and(EstablishedSession::has_previous_keys)
+                {
+                    contact.previous_keys_until = Some(grace_deadline(std::time::Instant::now()));
+                }
+            }
+            OpenedUnder::Current | OpenedUnder::Previous => {}
+        }
+    }
+
+    /// The peer's re-key offer: answer it if it is valid and the peer's
+    /// turn. The answer is persisted BEFORE it leaves: once the peer
+    /// receives it, the peer switches to keys derived from it, so a crash
+    /// that lost it would leave the two sides with different keys.
+    async fn handle_rekey_offer(
+        &mut self,
+        index: usize,
+        epoch: u64,
+        ek: &[u8; MLKEM768_PUBLIC_KEY_LEN],
+    ) {
+        let own_ik = self.identity.curve25519_identity();
+        let peer_ik = self.contacts[index].curve_identity;
+        let Some(session) = self.contacts[index].session.as_mut() else {
+            return;
+        };
+        let ct = match session.rekey_respond(&own_ik, &peer_ik, epoch, ek) {
+            Ok(Some(ct)) => ct,
+            Ok(None) => return,
+            Err(e) => {
+                self.events.on_error(format!("re-key answer failed: {e}"));
+                return;
+            }
+        };
+        // The pending next layer took the extra key slot: the previous
+        // epoch's keys are gone.
+        self.contacts[index].previous_keys_until = None;
+        if let Err(e) = self.persist_state() {
+            // Unsent: the peer repeats its offer and gets the same answer.
+            self.events.on_error(format!("persistence failed: {e}"));
+            return;
+        }
+        // Sealed under the current keys: the peer cannot use new ones yet.
+        let payload = encode_rekey_ct(epoch, &ct);
+        self.seal_and_send(index, &payload).await;
+    }
+
+    /// The peer's answer to our offer: switch to the new keys and tell the
+    /// peer under them. The switch is persisted BEFORE the notice leaves,
+    /// for the same reason as the answer itself.
+    async fn handle_rekey_answer(
+        &mut self,
+        index: usize,
+        epoch: u64,
+        ct: &[u8; KEM_CIPHERTEXT_LEN],
+    ) {
+        let own_ik = self.identity.curve25519_identity();
+        let peer_ik = self.contacts[index].curve_identity;
+        let Some(session) = self.contacts[index].session.as_mut() else {
+            return;
+        };
+        match session.rekey_finish(&own_ik, &peer_ik, epoch, ct) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(e) => {
+                self.events
+                    .on_error(format!("re-key completion failed: {e}"));
+                return;
+            }
+        }
+        let contact = &mut self.contacts[index];
+        contact.rekey_messages = 0;
+        contact.rekey_since = unix_now();
+        contact.rekey_hold_until = 0;
+        contact.rekey_resend = None;
+        // The previous keys stay until the peer is seen on the new ones.
+        contact.previous_keys_until = None;
+        let contact_id = contact.id;
+        self.events.on_session_rekeyed(contact_id, epoch);
+        if let Err(e) = self.persist_state() {
+            // Unsent: the maintenance tick sends the notice.
+            self.events.on_error(format!("persistence failed: {e}"));
+            return;
+        }
+        let payload = encode_rekey_done(epoch);
+        self.seal_and_send(index, &payload).await;
+        self.contacts[index].rekey_resend = Some(RekeyResend {
+            retries: 0,
+            last_sent: std::time::Instant::now(),
+        });
+    }
+
+    /// The peer's completion notice for `epoch`. Opening it already moved
+    /// us, as the responder, to the new keys; echo it once so the initiator
+    /// sees a record under those keys right away, stops re-sending the
+    /// notice and can retire the previous keys even when we have nothing
+    /// else to say. The initiator never echoes, so the exchange ends here.
+    async fn handle_rekey_done(&mut self, index: usize, epoch: u64) {
+        let own_ik = self.identity.curve25519_identity();
+        let contact = &self.contacts[index];
+        let answered_this_epoch = epoch > 0
+            && initiates_epoch(epoch, &contact.curve_identity, &own_ik)
+            && contact
+                .session
+                .as_ref()
+                .is_some_and(|session| session.epoch() == epoch);
+        if answered_this_epoch {
+            let payload = encode_rekey_done(epoch);
+            self.seal_and_send(index, &payload).await;
+        }
+    }
+
+    /// Sends our offer for the next epoch — the outstanding one, or a new
+    /// one if it is our turn — and arms its re-send schedule with
+    /// `retries` re-sends done. The offer is persisted BEFORE it leaves: a
+    /// peer answers only the first encapsulation key of an epoch, so one
+    /// forgotten in a crash would block re-keying for good.
+    async fn send_rekey_offer(&mut self, index: usize, retries: usize) {
+        let own_ik = self.identity.curve25519_identity();
+        let peer_ik = self.contacts[index].curve_identity;
+        let Some(session) = self.contacts[index].session.as_mut() else {
+            return;
+        };
+        let offer = match session.rekey_offer(&own_ik, &peer_ik) {
+            Ok(Some(offer)) => offer,
+            Ok(None) => return,
+            Err(e) => {
+                self.events.on_error(format!("re-key offer failed: {e}"));
+                return;
+            }
+        };
+        if let Err(e) = self.persist_state() {
+            self.events.on_error(format!("persistence failed: {e}"));
+            return;
+        }
+        let payload = encode_rekey_ek(offer.epoch, &offer.ek);
+        self.seal_and_send(index, &payload).await;
+        self.contacts[index].rekey_resend = Some(RekeyResend {
+            retries,
+            last_sent: std::time::Instant::now(),
+        });
+    }
+
+    /// Re-key maintenance on every confirmed session: drop expired previous
+    /// keys, re-send what the peer has not reacted to, and start a new
+    /// epoch when one is due and it is our turn.
+    async fn rekey_tick(&mut self) {
+        let own_ik = self.identity.curve25519_identity();
+        let now = std::time::Instant::now();
+        let wall = unix_now();
+        let mut changed = false;
+        for index in 0..self.contacts.len() {
+            let contact = &mut self.contacts[index];
+            if contact.pending_init.is_some() {
+                continue;
+            }
+            let Some(session) = contact.session.as_mut() else {
+                continue;
+            };
+            if contact
+                .previous_keys_until
+                .is_some_and(|deadline| now >= deadline)
+            {
+                session.drop_previous_keys();
+                contact.previous_keys_until = None;
+                changed = true;
+            }
+            match contact.next_rekey_step(&own_ik, now, wall) {
+                RekeyStep::Idle => {}
+                RekeyStep::Held => changed = true,
+                RekeyStep::Offer { retries } => {
+                    self.send_rekey_offer(index, retries).await;
+                    changed = true;
+                }
+                RekeyStep::Done { retries } => {
+                    let epoch = contact.session.as_ref().map_or(0, |s| s.epoch());
+                    // The switch must be on disk before the notice leaves.
+                    if let Err(e) = self.persist_state() {
+                        self.events.on_error(format!("persistence failed: {e}"));
+                        continue;
+                    }
+                    let payload = encode_rekey_done(epoch);
+                    self.seal_and_send(index, &payload).await;
+                    self.contacts[index].rekey_resend = Some(RekeyResend {
+                        retries,
+                        last_sent: std::time::Instant::now(),
+                    });
+                    changed = true;
+                }
+            }
+        }
+        // Sealing advanced the ratchets — the exported sessions must match.
+        if changed && let Err(e) = self.persist_state() {
+            self.events.on_error(format!("persistence failed: {e}"));
+        }
+    }
+
+    /// Manual re-key: starts the next epoch now if this side may (see
+    /// [`ContactState::may_start_rekey`]); silently nothing otherwise.
+    async fn handle_request_rekey(&mut self, contact_id: u64) {
+        let Some(index) = self.contacts.iter().position(|c| c.id == contact_id) else {
+            return;
+        };
+        let own_ik = self.identity.curve25519_identity();
+        if !self.contacts[index].may_start_rekey(&own_ik, unix_now()) {
+            return;
+        }
+        self.send_rekey_offer(index, 0).await;
+        // Sealing advanced the ratchet — the exported session must match.
+        if let Err(e) = self.persist_state() {
+            self.events.on_error(format!("persistence failed: {e}"));
+        }
+    }
+
     async fn handle_incoming(&mut self, payload: &[u8]) {
         if payload.len() != RECORD_LEN {
             return; // ignore junk-sized traffic quietly
@@ -1537,17 +1997,28 @@ impl<T: MixnetTransport> Engine<T> {
             let Some(session) = self.contacts[index].session.as_mut() else {
                 continue;
             };
-            let Ok(plaintext) = session.open_record(payload) else {
+            let Ok((plaintext, under)) = session.open_record_traced(payload) else {
                 continue;
             };
             let contact_id = self.contacts[index].id;
             self.confirm_session(index);
+            self.note_opened_under(index, under);
+            // Our switch to the new keys must be on disk before anything is
+            // sealed under them (the echo, acks): the peer retires the old
+            // keys once it sees one such record.
+            if under == OpenedUnder::Promoted
+                && let Err(e) = self.persist_state()
+            {
+                self.events.on_error(format!("persistence failed: {e}"));
+            }
             let mut ack_ids: Vec<[u8; MSG_ID_LEN]> = Vec::new();
             match decode_app_message(&plaintext) {
                 Decoded::Message(AppMessage::TextV2 { id, text }) => {
                     // A retransmission of a text we already have means our
                     // ack was lost: acknowledge again, never show it twice.
                     if !self.is_duplicate_inbound(contact_id, id) {
+                        let contact = &mut self.contacts[index];
+                        contact.rekey_messages = contact.rekey_messages.saturating_add(1);
                         let timestamp = unix_now();
                         self.record_history(
                             contact_id,
@@ -1601,6 +2072,15 @@ impl<T: MixnetTransport> Engine<T> {
                     // (best-effort semantics, authenticated by the session).
                     self.contacts[index].ttl_seconds = seconds;
                     self.events.on_ttl_changed(contact_id, seconds);
+                }
+                Decoded::Message(AppMessage::RekeyEk { epoch, ek }) => {
+                    self.handle_rekey_offer(index, epoch, &ek).await;
+                }
+                Decoded::Message(AppMessage::RekeyCt { epoch, ct }) => {
+                    self.handle_rekey_answer(index, epoch, &ct).await;
+                }
+                Decoded::Message(AppMessage::RekeyDone(epoch)) => {
+                    self.handle_rekey_done(index, epoch).await;
                 }
                 Decoded::UnknownKind => {
                     // A future protocol kind — dropped silently so
@@ -1684,6 +2164,7 @@ impl<T: MixnetTransport> Engine<T> {
                             self.contacts[existing].verified = false;
                         }
                         self.contacts[existing].session = Some(outcome.session);
+                        self.contacts[existing].reset_rekey();
                         // Whatever we initiated before is superseded.
                         self.contacts[existing].pending_init = None;
                         self.contacts[existing].address = address;
@@ -1705,6 +2186,11 @@ impl<T: MixnetTransport> Engine<T> {
                             verified: false,
                             ttl_seconds: 0,
                             pending_init: None,
+                            rekey_messages: 0,
+                            rekey_since: unix_now(),
+                            rekey_hold_until: 0,
+                            rekey_resend: None,
+                            previous_keys_until: None,
                         });
                         self.events.on_new_contact(id, alias);
                         self.contacts.len() - 1
@@ -1888,7 +2374,7 @@ impl<T: MixnetTransport> Engine<T> {
         let pickle_key = self.store.subkey(SESSION_PICKLE_LABEL)?;
         // The blob carries exported session keys — wiped on drop.
         let mut blob = Zeroizing::new(Vec::new());
-        blob.push(BLOB_VERSION_4);
+        blob.push(BLOB_VERSION_5);
         blob.extend_from_slice(&(self.contacts.len() as u32).to_be_bytes());
         for contact in &self.contacts {
             blob.extend_from_slice(&contact.id.to_be_bytes());
@@ -1934,6 +2420,9 @@ impl<T: MixnetTransport> Engine<T> {
                 }
                 None => blob.push(0),
             }
+            blob.extend_from_slice(&contact.rekey_messages.to_be_bytes());
+            blob.extend_from_slice(&contact.rekey_since.to_be_bytes());
+            blob.extend_from_slice(&contact.rekey_hold_until.to_be_bytes());
         }
         self.store.put(KEY_CONTACTS, &blob)
     }
@@ -1945,15 +2434,21 @@ impl<T: MixnetTransport> Engine<T> {
         let pickle_key = self.store.subkey(SESSION_PICKLE_LABEL)?;
         let mut cursor = Cursor::new(&blob);
 
-        // Same version disambiguation as the history blob. v2 and v3 share
+        // v1 has no version byte: it opens with a big-endian u32 count,
+        // whose first byte is 0 for any realistic count. v2 and v3 share
         // the layout; only v3+ verified flags cover the Curve25519-bound
         // safety number, so v2 flags are dropped below. v4 appends the
-        // optional pending init record.
+        // optional pending init record; v5 the re-key counters, with
+        // sessions in the epoch-aware export layout. Any other first byte
+        // means a newer format: refused rather than misread as v1.
         let version = match blob.first() {
+            Some(&BLOB_VERSION_5) => 5,
             Some(&BLOB_VERSION_4) => 4,
             Some(&BLOB_VERSION_3) => 3,
             Some(&BLOB_VERSION_2) => 2,
-            _ => 1,
+            Some(&0) => 1,
+            Some(_) => return Err(StorageError::UnsupportedVersion),
+            None => return Err(StorageError::Corrupt),
         };
         let v2 = version >= 2;
         if v2 {
@@ -2005,13 +2500,16 @@ impl<T: MixnetTransport> Engine<T> {
             } else {
                 None
             };
-            let session = if cursor.take_bytes(1).ok_or(StorageError::Corrupt)?[0] == 1 {
+            let mut session = if cursor.take_bytes(1).ok_or(StorageError::Corrupt)?[0] == 1 {
                 let len = cursor.take_u32().ok_or(StorageError::Corrupt)? as usize;
                 let exported = cursor.take_bytes(len).ok_or(StorageError::Corrupt)?;
-                Some(
+                let imported = if version >= 5 {
                     EstablishedSession::import(exported, &pickle_key)
-                        .map_err(|_| StorageError::Corrupt)?,
-                )
+                } else {
+                    // Written before re-keying existed: epoch 0.
+                    EstablishedSession::import_legacy(exported, &pickle_key)
+                };
+                Some(imported.map_err(|_| StorageError::Corrupt)?)
             } else {
                 None
             };
@@ -2040,6 +2538,21 @@ impl<T: MixnetTransport> Engine<T> {
                 } else {
                     None
                 };
+            let (rekey_messages, rekey_since, rekey_hold_until) = if version >= 5 {
+                let messages = cursor.take_u32().ok_or(StorageError::Corrupt)?;
+                let since = cursor.take_u64().ok_or(StorageError::Corrupt)?;
+                let hold = cursor.take_u64().ok_or(StorageError::Corrupt)?;
+                (messages, since, hold)
+            } else {
+                (0, unix_now(), 0)
+            };
+            // Previous-epoch keys left over from before the restart are
+            // retired now — unless the peer may still seal under them.
+            if let Some(restored) = session.as_mut()
+                && !restored.awaiting_confirmation()
+            {
+                restored.drop_previous_keys();
+            }
             self.next_id = self.next_id.max(id + 1);
             self.contacts.push(ContactState {
                 id,
@@ -2052,6 +2565,11 @@ impl<T: MixnetTransport> Engine<T> {
                 verified,
                 ttl_seconds,
                 pending_init,
+                rekey_messages,
+                rekey_since,
+                rekey_hold_until,
+                rekey_resend: None,
+                previous_keys_until: None,
             });
         }
         Ok(())
@@ -2114,6 +2632,19 @@ enum AppMessage {
     /// The sender changed the conversation's disappearing-messages TTL
     /// (seconds; 0 = off). Applies to messages sent afterwards.
     TtlUpdate(u32),
+    /// Re-key offer: the sender's fresh ML-KEM-768 encapsulation key for
+    /// `epoch`.
+    RekeyEk {
+        epoch: u64,
+        ek: Box<[u8; MLKEM768_PUBLIC_KEY_LEN]>,
+    },
+    /// Re-key answer: the ML-KEM-768 ciphertext for the offer of `epoch`.
+    RekeyCt {
+        epoch: u64,
+        ct: Box<[u8; KEM_CIPHERTEXT_LEN]>,
+    },
+    /// Re-key completion: the sender switched to the keys of this epoch.
+    RekeyDone(u64),
 }
 
 /// Outcome of decoding an inner plaintext.
@@ -2242,6 +2773,59 @@ fn encode_intro(address: &str, ed_identity: &[u8; IDENTITY_LEN], text: &str) -> 
     out
 }
 
+fn encode_rekey_ek(epoch: u64, ek: &[u8; MLKEM768_PUBLIC_KEY_LEN]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + REKEY_EPOCH_LEN + MLKEM768_PUBLIC_KEY_LEN);
+    out.push(APP_KIND_REKEY_EK);
+    out.extend_from_slice(&epoch.to_be_bytes());
+    out.extend_from_slice(ek);
+    out
+}
+
+fn encode_rekey_ct(epoch: u64, ct: &[u8; KEM_CIPHERTEXT_LEN]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + REKEY_EPOCH_LEN + KEM_CIPHERTEXT_LEN);
+    out.push(APP_KIND_REKEY_CT);
+    out.extend_from_slice(&epoch.to_be_bytes());
+    out.extend_from_slice(ct);
+    out
+}
+
+fn encode_rekey_done(epoch: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + REKEY_EPOCH_LEN);
+    out.push(APP_KIND_REKEY_DONE);
+    out.extend_from_slice(&epoch.to_be_bytes());
+    out
+}
+
+/// Splits a re-key body into its epoch and a fixed-size remainder of
+/// exactly `N` bytes; `None` for any other length.
+fn split_rekey_body<const N: usize>(body: &[u8]) -> Option<(u64, [u8; N])> {
+    let (epoch, rest) = body.split_at_checked(REKEY_EPOCH_LEN)?;
+    let epoch: [u8; REKEY_EPOCH_LEN] = epoch.try_into().ok()?;
+    let rest: [u8; N] = rest.try_into().ok()?;
+    Some((u64::from_be_bytes(epoch), rest))
+}
+
+fn decode_rekey_ek(body: &[u8]) -> Option<AppMessage> {
+    let (epoch, ek) = split_rekey_body::<MLKEM768_PUBLIC_KEY_LEN>(body)?;
+    Some(AppMessage::RekeyEk {
+        epoch,
+        ek: Box::new(ek),
+    })
+}
+
+fn decode_rekey_ct(body: &[u8]) -> Option<AppMessage> {
+    let (epoch, ct) = split_rekey_body::<KEM_CIPHERTEXT_LEN>(body)?;
+    Some(AppMessage::RekeyCt {
+        epoch,
+        ct: Box::new(ct),
+    })
+}
+
+fn decode_rekey_done(body: &[u8]) -> Option<AppMessage> {
+    let (epoch, _) = split_rekey_body::<0>(body)?;
+    Some(AppMessage::RekeyDone(epoch))
+}
+
 fn encode_address_update(address: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(1 + address.len());
     out.push(APP_KIND_ADDRESS);
@@ -2298,12 +2882,22 @@ fn decode_app_message(payload: &[u8]) -> Decoded {
             let seconds: Option<[u8; 4]> = body.try_into().ok();
             seconds.map(|b| AppMessage::TtlUpdate(u32::from_be_bytes(b)))
         }
+        APP_KIND_REKEY_EK => decode_rekey_ek(body),
+        APP_KIND_REKEY_CT => decode_rekey_ct(body),
+        APP_KIND_REKEY_DONE => decode_rekey_done(body),
         _ => return Decoded::UnknownKind,
     };
     match message {
         Some(message) => Decoded::Message(message),
         None => Decoded::Malformed,
     }
+}
+
+/// Fuzzing entry point: decodes one inner application payload and discards
+/// the result.
+#[doc(hidden)]
+pub fn fuzz_decode_app_message(payload: &[u8]) {
+    let _ = decode_app_message(payload);
 }
 
 fn default_alias(curve_identity: &[u8; IDENTITY_LEN]) -> String {
@@ -2459,6 +3053,122 @@ mod tests {
     }
 
     #[test]
+    fn rekey_offer_round_trips() {
+        let mut ek = [0u8; MLKEM768_PUBLIC_KEY_LEN];
+        for (i, byte) in ek.iter_mut().enumerate() {
+            *byte = (i % 251) as u8;
+        }
+        let encoded = encode_rekey_ek(7, &ek);
+        assert_eq!(encoded.len(), 1 + REKEY_EPOCH_LEN + MLKEM768_PUBLIC_KEY_LEN);
+        match decode_app_message(&encoded) {
+            Decoded::Message(AppMessage::RekeyEk { epoch, ek: got }) => {
+                assert_eq!(epoch, 7);
+                assert_eq!(*got, ek);
+            }
+            _ => panic!("expected a re-key offer"),
+        }
+    }
+
+    #[test]
+    fn rekey_answer_round_trips() {
+        let mut ct = [0u8; KEM_CIPHERTEXT_LEN];
+        for (i, byte) in ct.iter_mut().enumerate() {
+            *byte = (i % 241) as u8;
+        }
+        let encoded = encode_rekey_ct(u64::MAX, &ct);
+        assert_eq!(encoded.len(), 1 + REKEY_EPOCH_LEN + KEM_CIPHERTEXT_LEN);
+        match decode_app_message(&encoded) {
+            Decoded::Message(AppMessage::RekeyCt { epoch, ct: got }) => {
+                assert_eq!(epoch, u64::MAX);
+                assert_eq!(*got, ct);
+            }
+            _ => panic!("expected a re-key answer"),
+        }
+    }
+
+    #[test]
+    fn rekey_done_round_trips() {
+        let encoded = encode_rekey_done(0x0102_0304_0506_0708);
+        assert_eq!(encoded.len(), 1 + REKEY_EPOCH_LEN);
+        assert_eq!(&encoded[1..], &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert!(matches!(
+            decode_app_message(&encoded),
+            Decoded::Message(AppMessage::RekeyDone(0x0102_0304_0506_0708))
+        ));
+    }
+
+    #[test]
+    fn rekey_messages_of_the_wrong_length_are_malformed() {
+        let full = [
+            encode_rekey_ek(1, &[9u8; MLKEM768_PUBLIC_KEY_LEN]),
+            encode_rekey_ct(1, &[9u8; KEM_CIPHERTEXT_LEN]),
+            encode_rekey_done(1),
+        ];
+        for encoded in full {
+            let kind = encoded[0];
+            let mut longer = encoded.clone();
+            longer.push(0);
+            let shorter = &encoded[..encoded.len() - 1];
+            for payload in [&longer[..], shorter, &[kind][..], &encoded[..5]] {
+                assert!(
+                    matches!(decode_app_message(payload), Decoded::Malformed),
+                    "kind {kind}, {} bytes",
+                    payload.len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rekey_kinds_are_known_and_reserved_kinds_stay_unknown() {
+        // 9, 10 and 11 are assigned now: a bad body is malformed, not unknown.
+        for kind in [9u8, 10, 11] {
+            let mut payload = vec![kind];
+            payload.extend_from_slice(&[0u8; 48]);
+            assert!(matches!(decode_app_message(&payload), Decoded::Malformed));
+        }
+        for kind in [5u8, 6, 7, 12] {
+            assert!(matches!(
+                decode_app_message(&[kind, 0, 0, 0, 0, 0, 0, 0, 0]),
+                Decoded::UnknownKind
+            ));
+        }
+    }
+
+    #[test]
+    fn rekey_due_truth_table() {
+        let now = 10 * REKEY_AFTER_SECS;
+        // Message threshold.
+        assert!(!rekey_due(REKEY_AFTER_MESSAGES - 1, now, now));
+        assert!(rekey_due(REKEY_AFTER_MESSAGES, now, now));
+        // Time alone never triggers: an idle conversation stays put.
+        assert!(!rekey_due(0, now - 2 * REKEY_AFTER_SECS, now));
+        // One text and a day.
+        assert!(rekey_due(1, now - REKEY_AFTER_SECS, now));
+        assert!(!rekey_due(1, now - REKEY_AFTER_SECS + 1, now));
+        // A clock going backwards does not underflow.
+        assert!(!rekey_due(1, now + 1000, now));
+        assert!(!rekey_due(1, u64::MAX, 0));
+    }
+
+    #[test]
+    fn rekey_resend_follows_the_retry_schedule() {
+        use super::RekeyResendAction::{GiveUp, Resend, Wait};
+        assert_eq!(rekey_resend_action(0, 0), Wait);
+        assert_eq!(rekey_resend_action(0, RETRY_DELAYS_SECS[0] - 1), Wait);
+        assert_eq!(rekey_resend_action(0, RETRY_DELAYS_SECS[0]), Resend);
+        for (retries, delay) in RETRY_DELAYS_SECS.iter().copied().enumerate() {
+            assert_eq!(rekey_resend_action(retries, delay - 1), Wait);
+            assert_eq!(rekey_resend_action(retries, delay), Resend);
+        }
+        let used_up = RETRY_DELAYS_SECS.len();
+        let last = RETRY_DELAYS_SECS[used_up - 1];
+        assert_eq!(rekey_resend_action(used_up, last - 1), Wait);
+        assert_eq!(rekey_resend_action(used_up, last), GiveUp);
+        assert_eq!(rekey_resend_action(used_up + 3, u64::MAX), GiveUp);
+    }
+
+    #[test]
     fn retry_schedule_backs_off_then_holds_the_last_delay() {
         assert_eq!(retry_delay_secs(0), RETRY_DELAYS_SECS[0]);
         let last = RETRY_DELAYS_SECS[RETRY_DELAYS_SECS.len() - 1];
@@ -2479,7 +3189,7 @@ mod tests {
             // parsed contact ids out of it and found none once the version
             // byte changed, leaving every history behind.
             store
-                .put(KEY_CONTACTS, &[BLOB_VERSION_4, 0, 0, 0, 0])
+                .put(KEY_CONTACTS, &[BLOB_VERSION_5, 0, 0, 0, 0])
                 .expect("put contacts");
             store.put(&history_key(1), b"one").expect("put history");
             store.put(&history_key(42), b"two").expect("put history");

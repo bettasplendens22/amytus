@@ -150,10 +150,9 @@ pub(crate) fn open_with(
 /// The directional outer AEAD for one established session.
 ///
 /// Holds exactly two keys: one to seal outbound records, one to open
-/// inbound ones. Static for the session lifetime in v1 (PROTOCOL.md §3):
-/// the protocol does not re-key sessions yet. [`rekey`](Self::rekey) is the
-/// derivation step for that; it returns a fresh layer and leaves this one
-/// untouched.
+/// inbound ones. The keys of one layer never change: a session moves to
+/// new keys by deriving a fresh layer with [`rekey`](Self::rekey), which
+/// leaves this one untouched (PROTOCOL.md §3b).
 pub struct OuterLayer {
     seal_key: OuterKey,
     open_key: OuterKey,
