@@ -11,14 +11,18 @@
 //! the responder only, sealing the one init record; and the **directional
 //! session keys**, bound to both identities, sealing everything after.
 
+use std::cmp::Ordering;
 use std::error::Error;
 use std::fmt;
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use hkdf::Hkdf;
-use sha2::Sha256;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use sha2::{Digest, Sha256};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+use crate::crypto::bundle::MLKEM768_PUBLIC_KEY_LEN;
+use crate::protocol::envelope::KEM_CIPHERTEXT_LEN;
 
 /// ML-KEM-768 shared secrets are 32 bytes (FIPS 203).
 pub const SHARED_SECRET_LEN: usize = 32;
@@ -34,6 +38,16 @@ pub const IDENTITY_KEY_LEN: usize = 32;
 const INFO_A2B: &[u8] = b"am-v1/pq-outer/a2b";
 const INFO_B2A: &[u8] = b"am-v1/pq-outer/b2a";
 const INFO_INIT: &[u8] = b"am-v1/pq-init";
+const INFO_REKEY_LO: &[u8] = b"am-v1/pq-rekey/lo";
+const INFO_REKEY_HI: &[u8] = b"am-v1/pq-rekey/hi";
+
+/// Big-endian `u64` re-key epoch.
+const EPOCH_LEN: usize = 8;
+/// SHA-256 digest length.
+const DIGEST_LEN: usize = 32;
+/// Per-exchange context bound into both re-key labels:
+/// `epoch (8) ‖ SHA-256(ek) (32) ‖ SHA-256(ct) (32)`.
+const REKEY_CONTEXT_LEN: usize = EPOCH_LEN + 2 * DIGEST_LEN;
 
 /// Role this endpoint played during session establishment (PROTOCOL.md §3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,8 +66,9 @@ pub enum Role {
 pub enum OuterError {
     /// The record is too short to contain a nonce and a tag.
     Malformed,
-    /// Key derivation failed (cannot happen for the fixed output length;
-    /// kept as an error instead of a panic path).
+    /// Key derivation failed: a re-key between equal identities, or an
+    /// HKDF expand error (cannot happen for the fixed output length; kept
+    /// as an error instead of a panic path).
     Derive,
     /// Sealing failed (nonce generation or AEAD internals).
     Seal,
@@ -135,8 +150,10 @@ pub(crate) fn open_with(
 /// The directional outer AEAD for one established session.
 ///
 /// Holds exactly two keys: one to seal outbound records, one to open
-/// inbound ones. Static for the session lifetime in v1 — no PQ ratcheting,
-/// declared in PROTOCOL.md §3.
+/// inbound ones. Static for the session lifetime in v1 (PROTOCOL.md §3):
+/// the protocol does not re-key sessions yet. [`rekey`](Self::rekey) is the
+/// derivation step for that; it returns a fresh layer and leaves this one
+/// untouched.
 pub struct OuterLayer {
     seal_key: OuterKey,
     open_key: OuterKey,
@@ -177,6 +194,71 @@ impl OuterLayer {
                 seal_key: b2a,
                 open_key: a2b,
             },
+        })
+    }
+
+    /// Derives the next directional key pair from this one and a fresh
+    /// ML-KEM-768 exchange (`ek`, `ct`, shared secret `ss`).
+    ///
+    /// The new secret is MIXED with both current keys (HKDF salt
+    /// `K_lo ‖ K_hi`, ordered by identity) rather than replacing them, so a
+    /// weak or failed KEM step can never leave the session worse off than
+    /// before. Each direction gets its own label, and `epoch` plus SHA-256
+    /// of `ek` and `ct` bind the derived keys to this one exchange. `self`
+    /// is not modified: the caller decides how long the old layer stays
+    /// usable. Equal identities are rejected. Caller zeroizes `ss`.
+    pub fn rekey(
+        &self,
+        own_ik: &[u8; IDENTITY_KEY_LEN],
+        peer_ik: &[u8; IDENTITY_KEY_LEN],
+        epoch: u64,
+        ek: &[u8; MLKEM768_PUBLIC_KEY_LEN],
+        ct: &[u8; KEM_CIPHERTEXT_LEN],
+        ss: &[u8; SHARED_SECRET_LEN],
+    ) -> Result<Self, OuterError> {
+        let own_is_lo = match own_ik.cmp(peer_ik) {
+            Ordering::Less => true,
+            Ordering::Greater => false,
+            Ordering::Equal => return Err(OuterError::Derive),
+        };
+        let (k_lo, k_hi) = if own_is_lo {
+            (&self.seal_key, &self.open_key)
+        } else {
+            (&self.open_key, &self.seal_key)
+        };
+
+        let mut salt = Zeroizing::new([0u8; 2 * OUTER_KEY_LEN]);
+        salt[..OUTER_KEY_LEN].copy_from_slice(&k_lo.0);
+        salt[OUTER_KEY_LEN..].copy_from_slice(&k_hi.0);
+        let hk = Hkdf::<Sha256>::new(Some(salt.as_slice()), ss);
+
+        let mut context = [0u8; REKEY_CONTEXT_LEN];
+        context[..EPOCH_LEN].copy_from_slice(&epoch.to_be_bytes());
+        context[EPOCH_LEN..EPOCH_LEN + DIGEST_LEN].copy_from_slice(&Sha256::digest(ek));
+        context[EPOCH_LEN + DIGEST_LEN..].copy_from_slice(&Sha256::digest(ct));
+
+        let expand = |label: &[u8]| -> Result<OuterKey, OuterError> {
+            let mut info = Vec::with_capacity(label.len() + REKEY_CONTEXT_LEN);
+            info.extend_from_slice(label);
+            info.extend_from_slice(&context);
+            let mut derived = OuterKey([0u8; OUTER_KEY_LEN]);
+            hk.expand(&info, &mut derived.0)
+                .map_err(|_| OuterError::Derive)?;
+            Ok(derived)
+        };
+        let lo = expand(INFO_REKEY_LO)?;
+        let hi = expand(INFO_REKEY_HI)?;
+
+        Ok(if own_is_lo {
+            Self {
+                seal_key: lo,
+                open_key: hi,
+            }
+        } else {
+            Self {
+                seal_key: hi,
+                open_key: lo,
+            }
         })
     }
 
@@ -251,6 +333,9 @@ mod tests {
     const SS: [u8; SHARED_SECRET_LEN] = [0x11; SHARED_SECRET_LEN];
     const IK_A: [u8; IDENTITY_KEY_LEN] = [0xAA; IDENTITY_KEY_LEN];
     const IK_B: [u8; IDENTITY_KEY_LEN] = [0xBB; IDENTITY_KEY_LEN];
+    const EK: [u8; MLKEM768_PUBLIC_KEY_LEN] = [0x22; MLKEM768_PUBLIC_KEY_LEN];
+    const CT: [u8; KEM_CIPHERTEXT_LEN] = [0x33; KEM_CIPHERTEXT_LEN];
+    const REKEY_SS: [u8; SHARED_SECRET_LEN] = [0x44; SHARED_SECRET_LEN];
 
     fn pair() -> (OuterLayer, OuterLayer) {
         let a = OuterLayer::derive(Role::Initiator, &SS, &IK_A, &IK_B).expect("derive");
@@ -356,6 +441,122 @@ mod tests {
             hex(&a.open_key.0),
             "5b14d33bb7720e360676945705dc0a3ff6227f37c704a2a169debdf2a109a114",
             "b2a key drifted"
+        );
+    }
+
+    /// Re-keys `layer` at epoch 1 with the shared test exchange.
+    fn rekey_once(
+        layer: &OuterLayer,
+        own_ik: &[u8; IDENTITY_KEY_LEN],
+        peer_ik: &[u8; IDENTITY_KEY_LEN],
+    ) -> OuterLayer {
+        layer
+            .rekey(own_ik, peer_ik, 1, &EK, &CT, &REKEY_SS)
+            .expect("rekey")
+    }
+
+    /// Derives the handshake pair for the given identities, then re-keys
+    /// both sides with the shared test exchange.
+    fn rekeyed_pair(
+        initiator_ik: &[u8; IDENTITY_KEY_LEN],
+        responder_ik: &[u8; IDENTITY_KEY_LEN],
+    ) -> (OuterLayer, OuterLayer) {
+        let a =
+            OuterLayer::derive(Role::Initiator, &SS, initiator_ik, responder_ik).expect("derive");
+        let b =
+            OuterLayer::derive(Role::Responder, &SS, initiator_ik, responder_ik).expect("derive");
+        let new_a = rekey_once(&a, initiator_ik, responder_ik);
+        let new_b = rekey_once(&b, responder_ik, initiator_ik);
+        (new_a, new_b)
+    }
+
+    /// Asserts that a record sealed by `sender` does not open at `receiver`.
+    fn assert_rejects(sender: &OuterLayer, receiver: &OuterLayer) {
+        let record = sender.seal(b"ping").expect("seal");
+        assert!(matches!(receiver.open(&record), Err(OuterError::Open)));
+    }
+
+    #[test]
+    fn rekey_is_mirrored() {
+        // Both identity orderings: initiator smaller, then initiator larger.
+        for (initiator_ik, responder_ik) in [(IK_A, IK_B), (IK_B, IK_A)] {
+            let (a, b) = rekeyed_pair(&initiator_ik, &responder_ik);
+
+            let to_b = a.seal(b"ping").expect("seal a->b");
+            assert_eq!(b.open(&to_b).expect("open at b"), b"ping");
+
+            let to_a = b.seal(b"pong").expect("seal b->a");
+            assert_eq!(a.open(&to_a).expect("open at a"), b"pong");
+
+            assert_rejects(&a, &a);
+            assert_rejects(&b, &b);
+        }
+    }
+
+    #[test]
+    fn rekey_changes_both_keys_and_retires_the_old_ones() {
+        let (old_a, old_b) = pair();
+        let (new_a, new_b) = rekeyed_pair(&IK_A, &IK_B);
+
+        assert_rejects(&old_a, &new_b);
+        assert_rejects(&old_b, &new_a);
+        assert_rejects(&new_a, &old_b);
+        assert_rejects(&new_b, &old_a);
+    }
+
+    #[test]
+    fn rekey_binds_epoch_transcript_and_secret() {
+        let (a, b) = pair();
+        let new_a = rekey_once(&a, &IK_A, &IK_B);
+
+        let mut other_ek = EK;
+        other_ek[0] ^= 0x01;
+        let mut other_ct = CT;
+        other_ct[0] ^= 0x01;
+        let mut other_ss = REKEY_SS;
+        other_ss[0] ^= 0x01;
+        let old_ss = [0x55; SHARED_SECRET_LEN];
+        let other_old = OuterLayer::derive(Role::Responder, &old_ss, &IK_A, &IK_B).expect("derive");
+
+        let variants = [
+            b.rekey(&IK_B, &IK_A, 2, &EK, &CT, &REKEY_SS),
+            b.rekey(&IK_B, &IK_A, 1, &other_ek, &CT, &REKEY_SS),
+            b.rekey(&IK_B, &IK_A, 1, &EK, &other_ct, &REKEY_SS),
+            b.rekey(&IK_B, &IK_A, 1, &EK, &CT, &other_ss),
+            other_old.rekey(&IK_B, &IK_A, 1, &EK, &CT, &REKEY_SS),
+        ];
+        for variant in variants {
+            let new_b = variant.expect("rekey b");
+            assert_rejects(&new_a, &new_b);
+            assert_rejects(&new_b, &new_a);
+        }
+    }
+
+    #[test]
+    fn rekey_rejects_equal_identities() {
+        let (a, _b) = pair();
+        assert!(matches!(
+            a.rekey(&IK_A, &IK_A, 1, &EK, &CT, &REKEY_SS),
+            Err(OuterError::Derive)
+        ));
+    }
+
+    #[test]
+    fn rekey_derivation_is_stable_kat() {
+        // Snapshot KAT: the handshake layer from `derivation_is_stable_kat`,
+        // re-keyed with fixed inputs, must always derive these exact keys.
+        // IK_A < IK_B, so the initiator seals with K_lo and opens with K_hi.
+        let (a, _b) = pair();
+        let new_a = rekey_once(&a, &IK_A, &IK_B);
+        assert_eq!(
+            hex(&new_a.seal_key.0),
+            "74691f31f09245a27a5107511f2b1cac45bf859476d686b350c76933adc39173",
+            "re-keyed lo key drifted"
+        );
+        assert_eq!(
+            hex(&new_a.open_key.0),
+            "a64b5b72a351d82e9db910993848f5e5c821782321e5d99e95ca62332fdc156d",
+            "re-keyed hi key drifted"
         );
     }
 }

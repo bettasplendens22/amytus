@@ -2,9 +2,10 @@
 //! bundle → handshake → session records → trial dispatch
 //! (PROTOCOL.md §6.3 property tests).
 
+use am_core::crypto::bundle::MLKEM768_PUBLIC_KEY_LEN;
 use am_core::crypto::identity::Identity;
 use am_core::crypto::{bundle::ContactBundle, handshake, session::SessionError};
-use am_core::protocol::envelope::RECORD_LEN;
+use am_core::protocol::envelope::{KEM_CIPHERTEXT_LEN, RECORD_LEN};
 use am_core::protocol::{Inbound, dispatch};
 
 fn establish() -> (
@@ -88,6 +89,41 @@ fn full_establishment_and_bidirectional_messaging() {
         bob_session.open_record(&followup).expect("open"),
         b"how are you?"
     );
+}
+
+/// A re-key payload is `kind (1) ‖ epoch (8) ‖ ek or ct`. Both sizes must
+/// fit a single fixed-size record through the full session path (outer
+/// layer, Olm, padding) in both directions.
+#[test]
+fn rekey_payloads_fit_in_one_record() {
+    let (_alice, _bob, mut alice_session, mut bob_session) = establish();
+
+    // Bob replies first so Alice's records are Normal Olm messages.
+    let reply = bob_session.seal_record(b"hello alice").expect("seal reply");
+    assert_eq!(
+        alice_session.open_record(&reply).expect("open reply"),
+        b"hello alice"
+    );
+
+    for body_len in [MLKEM768_PUBLIC_KEY_LEN, KEM_CIPHERTEXT_LEN] {
+        let mut payload = vec![0x5A; 1 + 8 + body_len];
+        payload[0] = 0x01;
+        payload[1..9].copy_from_slice(&7u64.to_be_bytes());
+
+        let to_bob = alice_session.seal_record(&payload).expect("seal a->b");
+        assert_eq!(to_bob.len(), RECORD_LEN);
+        assert_eq!(
+            bob_session.open_record(&to_bob).expect("open at b"),
+            payload
+        );
+
+        let to_alice = bob_session.seal_record(&payload).expect("seal b->a");
+        assert_eq!(to_alice.len(), RECORD_LEN);
+        assert_eq!(
+            alice_session.open_record(&to_alice).expect("open at a"),
+            payload
+        );
+    }
 }
 
 #[test]
