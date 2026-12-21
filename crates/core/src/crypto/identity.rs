@@ -58,7 +58,7 @@ pub struct Identity {
 }
 
 /// Expands the encapsulation key bytes from a stored seed.
-fn public_from_seed(seed: &[u8; MLKEM_SEED_LEN]) -> [u8; MLKEM768_PUBLIC_KEY_LEN] {
+pub(crate) fn public_from_seed(seed: &[u8; MLKEM_SEED_LEN]) -> [u8; MLKEM768_PUBLIC_KEY_LEN] {
     let dk = DecapsulationKey::from_seed((*seed).into());
     let mut public = [0u8; MLKEM768_PUBLIC_KEY_LEN];
     public.copy_from_slice(dk.encapsulation_key().to_bytes().as_slice());
