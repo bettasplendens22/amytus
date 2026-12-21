@@ -40,9 +40,14 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        Notifications.appVisible = true
-        Notifications.clearMessages(this)
+        // First: this is what may raise the PIN screen.
         viewModel.onForeground()
+        // Behind the PIN screen the conversations are not visible, so new
+        // messages keep raising alerts; MessengerViewModel.submitPin flips
+        // this once the PIN is accepted.
+        val locked = viewModel.state.value.appLocked
+        Notifications.appVisible = !locked
+        if (!locked) Notifications.clearMessages(this)
     }
 
     override fun onResume() {

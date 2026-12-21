@@ -1,10 +1,12 @@
 package org.amytus.app
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -12,25 +14,31 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.Card
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -40,25 +48,24 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-
-internal val Violet = Color(0xFF8B5CF6)
-internal val Bg = Color(0xFF0E1116)
-internal val Panel = Color(0xFF161B22)
-internal val Warn = Color(0xFFE0655A)
 
 @Composable
 fun App(viewModel: MessengerViewModel, storageDir: String) {
     val state by viewModel.state.collectAsState()
 
-    MaterialTheme(colorScheme = darkColorScheme(primary = Violet, background = Bg, surface = Panel)) {
-        Surface(modifier = Modifier.fillMaxSize(), color = Bg) {
+    AmytusTheme {
+        Surface(
+            modifier = Modifier.fillMaxSize(),
+            color = MaterialTheme.colorScheme.background,
+        ) {
             // safeDrawing = status bar + nav bar + IME: the layout shrinks
             // above the keyboard (with adjustResize in the manifest) instead
             // of panning the whole screen — the top bar stays visible.
@@ -88,32 +95,43 @@ private fun LockedScreen(state: UiState, viewModel: MessengerViewModel, storageD
     val biometricsAvailable = remember(state.resumeCount) { BiometricUnlock.isAvailable(context) }
 
     Column(
-        modifier = Modifier.fillMaxSize().padding(24.dp),
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 24.dp, vertical = 16.dp),
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Text("amytus", color = Violet, fontSize = 44.sp)
-        Text("private messaging over the Nym mixnet", color = Color.Gray)
-        Spacer(Modifier.height(24.dp))
+        LogoMark(96.dp)
+        Spacer(Modifier.height(20.dp))
+        Text("amytus", style = MaterialTheme.typography.headlineLarge)
+        Spacer(Modifier.height(4.dp))
+        Caption("private messaging over the Nym mixnet")
+        Spacer(Modifier.height(32.dp))
         OutlinedTextField(
             value = passphrase,
             onValueChange = { passphrase = it },
             label = { Text("storage passphrase") },
             visualTransformation = PasswordVisualTransformation(),
             singleLine = true,
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.fillMaxWidth(),
         )
         if (biometricsAvailable && !state.biometricEnrolled) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 Checkbox(
                     checked = saveForBiometrics,
                     onCheckedChange = { saveForBiometrics = it },
                 )
-                Text("Unlock with biometrics next time", color = Color.Gray, fontSize = 12.sp)
+                Caption("Unlock with biometrics next time")
             }
         } else {
-            Spacer(Modifier.height(12.dp))
+            Spacer(Modifier.height(16.dp))
         }
-        Button(onClick = {
+        PrimaryButton("Unlock") {
             confirmReset = false
             val wantsBiometrics =
                 saveForBiometrics && biometricsAvailable && !state.biometricEnrolled
@@ -146,10 +164,10 @@ private fun LockedScreen(state: UiState, viewModel: MessengerViewModel, storageD
             } else {
                 viewModel.unlock(storageDir, passphrase)
             }
-        }) { Text("Unlock") }
+        }
         if (state.biometricEnrolled) {
-            Spacer(Modifier.height(8.dp))
-            OutlinedButton(onClick = {
+            Spacer(Modifier.height(10.dp))
+            SecondaryButton("Unlock with biometrics") {
                 confirmReset = false
                 val cipher = BiometricUnlock.openingCipher(context)
                 if (cipher == null) {
@@ -180,7 +198,7 @@ private fun LockedScreen(state: UiState, viewModel: MessengerViewModel, storageD
                         onFailure = { reason -> viewModel.note(reason) },
                     )
                 }
-            }) { Text("Unlock with biometrics") }
+            }
         }
         Spacer(Modifier.height(8.dp))
         TextButton(onClick = {
@@ -194,12 +212,18 @@ private fun LockedScreen(state: UiState, viewModel: MessengerViewModel, storageD
             Text(
                 if (confirmReset) "Tap again to DELETE the store and start over"
                 else "Forgot passphrase? Reset store…",
-                color = if (confirmReset) Color(0xFFE0655A) else Color.Gray,
+                color = if (confirmReset) Palette.Warn else MaterialTheme.colorScheme.onSurfaceVariant,
+                style = MaterialTheme.typography.bodySmall,
             )
         }
         if (state.status.isNotEmpty()) {
             Spacer(Modifier.height(8.dp))
-            Text(state.status, color = Color(0xFFE0655A))
+            Text(
+                state.status,
+                color = Palette.Warn,
+                style = MaterialTheme.typography.bodySmall,
+                textAlign = TextAlign.Center,
+            )
         }
     }
 }
@@ -211,186 +235,205 @@ private fun ConnectingScreen(state: UiState) {
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        CircularProgressIndicator(color = Violet)
+        LogoMark(72.dp)
+        Spacer(Modifier.height(28.dp))
+        CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
         Spacer(Modifier.height(16.dp))
-        Text(state.status, color = Color.Gray)
+        Caption(state.status)
     }
 }
 
 @Composable
 private fun HomeScreen(state: UiState, viewModel: MessengerViewModel) {
     var showCard by remember { mutableStateOf(false) }
+    var showAdd by remember { mutableStateOf(false) }
     var alias by remember { mutableStateOf("") }
     var pastedCard by remember { mutableStateOf("") }
-    var showAdd by remember { mutableStateOf(false) }
     val clipboard = LocalClipboardManager.current
     val context = LocalContext.current
     // Re-read on every resume: the user may be back from the system dialog.
     val batteryExempt = remember(state.resumeCount) { DeviceChecks.batteryExempt(context) }
 
-    Scaffold(containerColor = Bg) { padding ->
+    Column(Modifier.fillMaxSize()) {
+        ScreenHeader(
+            title = "",
+            leading = { LogoMark(30.dp) },
+            actions = {
+                HeaderAction(Icons.Filled.Person, "My card") {
+                    showCard = !showCard
+                    showAdd = false
+                }
+                HeaderAction(Icons.Filled.Add, "Add contact") {
+                    showAdd = !showAdd
+                    showCard = false
+                }
+                HeaderAction(Icons.Filled.Settings, "Settings") { viewModel.openSettings() }
+            },
+        )
         LazyColumn(
-            modifier = Modifier.fillMaxSize().padding(padding).padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
         ) {
             item {
+                Text("Chats", style = MaterialTheme.typography.headlineLarge)
+                Spacer(Modifier.height(4.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text("amytus", color = Violet, fontSize = 24.sp)
-                        Text("● connected", color = Color(0xFF34D399), fontSize = 12.sp)
-                    }
-                    TextButton(onClick = { viewModel.openSettings() }) { Text("⚙", fontSize = 20.sp) }
+                    Box(Modifier.size(8.dp).clip(CircleShape).background(Palette.Good))
+                    Spacer(Modifier.width(6.dp))
+                    Caption(
+                        if (state.persistEnabled) "connected · persistent profile"
+                        else "connected · ephemeral session",
+                    )
                 }
+                Spacer(Modifier.height(14.dp))
             }
             if (!batteryExempt && !state.batteryPromptDismissed) {
                 item {
-                    Card {
-                        Column(Modifier.padding(12.dp)) {
-                            Text("Keep receiving while the phone is idle")
-                            Spacer(Modifier.height(4.dp))
-                            Text(
-                                "Android pauses this app's network access after a long " +
-                                    "idle period, so messages wait until the phone wakes " +
-                                    "up. Exempting the app from battery optimization " +
-                                    "avoids that, at some cost in battery life.",
-                                color = Color.Gray,
-                                fontSize = 11.sp,
-                            )
-                            Spacer(Modifier.height(8.dp))
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Button(onClick = {
-                                    DeviceChecks.requestBatteryExemption(context)
-                                }) { Text("Allow") }
-                                TextButton(onClick = { viewModel.dismissBatteryPrompt() }) {
-                                    Text("Not now")
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            item {
-                Card {
-                    Column(Modifier.padding(12.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text("Profile persistence", modifier = Modifier.width(180.dp))
-                            Switch(
-                                checked = state.persistEnabled,
-                                onCheckedChange = { viewModel.togglePersistence(it) },
-                            )
-                        }
+                    Panel {
                         Text(
-                            if (state.persistEnabled)
-                                "ON: identity, contacts, sessions and messages are stored " +
-                                    "encrypted on this device. Your address becomes stable from " +
-                                    "the next launch. Switching OFF deletes everything stored."
-                            else
-                                "OFF (default): ephemeral mode — everything lives in memory and is " +
-                                    "erased when the app closes. Every launch is a fresh identity.",
-                            color = Color.Gray,
-                            fontSize = 11.sp,
+                            "Keep receiving while the phone is idle",
+                            style = MaterialTheme.typography.titleMedium,
                         )
+                        Caption(
+                            "Android pauses this app's network access after a long " +
+                                "idle period, so messages wait until the phone wakes " +
+                                "up. Exempting the app from battery optimization " +
+                                "avoids that, at some cost in battery life.",
+                        )
+                        PrimaryButton("Allow") { DeviceChecks.requestBatteryExemption(context) }
+                        TextButton(
+                            onClick = { viewModel.dismissBatteryPrompt() },
+                            modifier = Modifier.align(Alignment.CenterHorizontally),
+                        ) { Text("Not now") }
                     }
-                }
-            }
-            item {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick = { showCard = !showCard }) {
-                        Text(if (showCard) "Hide my card" else "My card")
-                    }
-                    OutlinedButton(onClick = { showAdd = !showAdd }) { Text("Add contact") }
+                    Spacer(Modifier.height(12.dp))
                 }
             }
             if (showCard) {
                 item {
-                    Card {
-                        Column(Modifier.padding(12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                            // Text only: the ~2 KB PQ card is too dense for a
-                            // usable QR code.
-                            Text(
-                                "Send this text over a channel you trust, then compare " +
-                                    "safety numbers (🛡) with your contact.",
-                                color = Color.Gray,
-                                fontSize = 11.sp,
-                            )
-                            Spacer(Modifier.height(8.dp))
-                            Text(state.ownCard, color = Color.Gray, fontSize = 9.sp, maxLines = 6)
-                            Spacer(Modifier.height(8.dp))
-                            Button(onClick = {
-                                clipboard.setText(AnnotatedString(state.ownCard))
-                                viewModel.note("card copied to the clipboard")
-                            }) { Text("Copy card") }
+                    Panel {
+                        Text("My contact card", style = MaterialTheme.typography.titleMedium)
+                        // Text only: the ~2 KB PQ card is too dense for a
+                        // usable QR code.
+                        Caption(
+                            "Send this text over a channel you trust, then compare " +
+                                "safety numbers with your contact.",
+                        )
+                        Caption(state.ownCard, maxLines = 5)
+                        PrimaryButton("Copy card") {
+                            clipboard.setText(AnnotatedString(state.ownCard))
+                            viewModel.note("card copied to the clipboard")
                         }
                     }
+                    Spacer(Modifier.height(12.dp))
                 }
             }
             if (showAdd) {
                 item {
-                    Card {
-                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedTextField(
-                                value = alias,
-                                onValueChange = { alias = it },
-                                label = { Text("alias") },
-                                singleLine = true,
-                            )
-                            OutlinedTextField(
-                                value = pastedCard,
-                                onValueChange = { pastedCard = it },
-                                label = { Text("contact card") },
-                                maxLines = 4,
-                            )
-                            Text(
-                                "Paste the card your contact sent you.",
-                                color = Color.Gray,
-                                fontSize = 11.sp,
-                            )
-                            Button(onClick = {
-                                viewModel.addContact(pastedCard, alias)
-                                alias = ""
-                                pastedCard = ""
-                                showAdd = false
-                            }) { Text("Add contact") }
+                    Panel {
+                        Text("Add a contact", style = MaterialTheme.typography.titleMedium)
+                        OutlinedTextField(
+                            value = alias,
+                            onValueChange = { alias = it },
+                            label = { Text("name") },
+                            singleLine = true,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        OutlinedTextField(
+                            value = pastedCard,
+                            onValueChange = { pastedCard = it },
+                            label = { Text("contact card") },
+                            maxLines = 4,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Caption("Paste the card your contact sent you.")
+                        PrimaryButton("Add contact", enabled = pastedCard.isNotBlank()) {
+                            viewModel.addContact(pastedCard, alias)
+                            alias = ""
+                            pastedCard = ""
+                            showAdd = false
                         }
+                    }
+                    Spacer(Modifier.height(12.dp))
+                }
+            }
+            if (state.contacts.isEmpty() && !showCard && !showAdd) {
+                item {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 48.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        Text("No conversations yet", style = MaterialTheme.typography.titleMedium)
+                        Spacer(Modifier.height(6.dp))
+                        Caption(
+                            "Share your card and add your contact's card to start.",
+                        )
                     }
                 }
             }
-            items(state.contacts) { contact ->
-                Card(
-                    modifier = Modifier.fillMaxWidth().clickable { viewModel.select(contact.id) },
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.padding(14.dp).weight(1f)) {
-                            Text(contact.alias)
-                            val last = state.messages[contact.id]?.lastOrNull()
-                            if (last != null) {
-                                val age = relTime(last.timestamp)
-                                Text(
-                                    if (age.isEmpty()) last.text else "${last.text} · $age",
-                                    color = Color.Gray,
-                                    fontSize = 11.sp,
-                                    maxLines = 1,
-                                )
-                            }
-                        }
-                        val unread = state.unread[contact.id] ?: 0
-                        if (unread > 0) {
-                            Text(
-                                "$unread",
-                                color = Color.White,
-                                fontSize = 11.sp,
-                                modifier = Modifier
-                                    .padding(end = 14.dp)
-                                    .background(Violet, RoundedCornerShape(9.dp))
-                                    .padding(horizontal = 7.dp, vertical = 2.dp),
-                            )
-                        }
-                    }
-                }
+            items(state.contacts, key = { it.id.toLong() }) { contact ->
+                ChatRow(
+                    contact = contact,
+                    last = state.messages[contact.id]?.lastOrNull(),
+                    unread = state.unread[contact.id] ?: 0,
+                    onClick = { viewModel.select(contact.id) },
+                )
             }
-            item { Text(state.status, color = Color.Gray, fontSize = 11.sp) }
+            item {
+                Spacer(Modifier.height(12.dp))
+                Caption(state.status)
+            }
         }
     }
+}
+
+/** One conversation in the list: avatar, name, last message, age, unread. */
+@Composable
+private fun ChatRow(contact: Contact, last: Message?, unread: Int, onClick: () -> Unit) {
+    val preview = when {
+        last == null -> "No messages yet"
+        last.mine -> "You: ${last.text}"
+        else -> last.text
+    }
+    val age = if (last == null) "" else relTime(last.timestamp)
+
+    Column(Modifier.fillMaxWidth().clickable(onClick = onClick)) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Avatar(contact.id, contact.alias, 48.dp)
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    contact.alias,
+                    style = MaterialTheme.typography.titleMedium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Caption(preview, maxLines = 1)
+            }
+            Spacer(Modifier.width(8.dp))
+            Column(horizontalAlignment = Alignment.End) {
+                if (age.isNotEmpty()) Caption(age)
+                if (unread > 0) {
+                    Spacer(Modifier.height(4.dp))
+                    UnreadBadge(unread)
+                }
+            }
+        }
+        Hairline(Modifier.padding(start = 60.dp))
+    }
+}
+
+private fun ttlLabel(seconds: UInt): String = when (seconds) {
+    0u -> "off"
+    3600u -> "1 hour"
+    86400u -> "24 hours"
+    604800u -> "7 days"
+    else -> "custom"
 }
 
 @Composable
@@ -398,8 +441,14 @@ private fun ChatScreen(state: UiState, viewModel: MessengerViewModel) {
     val contactId = state.selected ?: return
     val contact = state.contacts.firstOrNull { it.id == contactId } ?: return
     val messages = state.messages[contactId].orEmpty()
-    var draft by remember { mutableStateOf("") }
+    // The field owns its text: typing must not round-trip through the
+    // state flow, which can drop characters under a fast keyboard. The
+    // view model only keeps a copy, so the text survives the PIN screen
+    // replacing this one.
+    var draft by remember(contactId) { mutableStateOf(state.drafts[contactId].orEmpty()) }
     val listState = rememberLazyListState()
+
+    BackHandler { viewModel.select(null) }
 
     // Keep the newest message in view — also when the keyboard opening
     // shrinks the list (the composer stays anchored right below it).
@@ -409,45 +458,70 @@ private fun ChatScreen(state: UiState, viewModel: MessengerViewModel) {
         }
     }
 
+    var menuOpen by remember { mutableStateOf(false) }
     var showRename by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
 
-    Column(Modifier.fillMaxSize().padding(16.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            TextButton(onClick = { viewModel.select(null) }) { Text("←", fontSize = 20.sp) }
-            Text(contact.alias, fontSize = 18.sp, modifier = Modifier.weight(1f))
-            TextButton(onClick = { viewModel.getSafetyNumber() }) { Text("🛡") }
-            TextButton(onClick = { showRename = true }) { Text("✏") }
-            TextButton(onClick = { confirmDelete = true }) { Text("🗑") }
-            TextButton(onClick = { viewModel.cycleTtl() }) {
-                val ttl = state.ttls[contactId] ?: 0u
-                Text(
-                    "⏱" + when (ttl) {
-                        0u -> ""
-                        3600u -> "1h"
-                        86400u -> "24h"
-                        604800u -> "7d"
-                        else -> "•"
-                    },
-                    fontSize = 12.sp,
-                )
-            }
-        }
+    Column(Modifier.fillMaxSize()) {
+        ScreenHeader(
+            title = contact.alias,
+            onBack = { viewModel.select(null) },
+            leading = {
+                Avatar(contact.id, contact.alias, 34.dp)
+                Spacer(Modifier.width(10.dp))
+            },
+            actions = {
+                HeaderAction(Icons.Filled.Lock, "Safety number") { viewModel.getSafetyNumber() }
+                Box {
+                    HeaderAction(Icons.Filled.MoreVert, "More") { menuOpen = true }
+                    DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                        DropdownMenuItem(
+                            text = { Text("Rename") },
+                            onClick = {
+                                menuOpen = false
+                                showRename = true
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    "Disappearing messages: " +
+                                        ttlLabel(state.ttls[contactId] ?: 0u),
+                                )
+                            },
+                            // Stays open so the setting can be cycled.
+                            onClick = { viewModel.cycleTtl() },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Delete conversation", color = Palette.Warn) },
+                            onClick = {
+                                menuOpen = false
+                                confirmDelete = true
+                            },
+                        )
+                    }
+                }
+            },
+        )
+        Hairline()
 
         if (state.showSafety) {
             AlertDialog(
                 onDismissRequest = { viewModel.dismissSafety() },
+                containerColor = MaterialTheme.colorScheme.surfaceVariant,
                 title = { Text("Safety number with ${contact.alias}") },
                 text = {
                     Column {
-                        Text(state.safetyDigits, color = Violet, fontSize = 16.sp)
-                        Spacer(Modifier.height(8.dp))
                         Text(
+                            state.safetyDigits,
+                            color = MaterialTheme.colorScheme.primary,
+                            style = MaterialTheme.typography.bodyLarge,
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Caption(
                             "Compare these 12 groups with your contact over a channel " +
                                 "you already trust. If they match, you are talking to " +
                                 "the right person.",
-                            fontSize = 12.sp,
-                            color = Color.Gray,
                         )
                     }
                 },
@@ -465,6 +539,7 @@ private fun ChatScreen(state: UiState, viewModel: MessengerViewModel) {
         if (confirmDelete) {
             AlertDialog(
                 onDismissRequest = { confirmDelete = false },
+                containerColor = MaterialTheme.colorScheme.surfaceVariant,
                 title = { Text("Delete this conversation?") },
                 text = {
                     Text(
@@ -477,7 +552,7 @@ private fun ChatScreen(state: UiState, viewModel: MessengerViewModel) {
                     TextButton(onClick = {
                         confirmDelete = false
                         viewModel.deleteContact()
-                    }) { Text("Delete + block", color = Color(0xFFE0655A)) }
+                    }) { Text("Delete + block", color = Palette.Warn) }
                 },
                 dismissButton = {
                     TextButton(onClick = { confirmDelete = false }) { Text("Cancel") }
@@ -489,12 +564,14 @@ private fun ChatScreen(state: UiState, viewModel: MessengerViewModel) {
             var newAlias by remember { mutableStateOf(contact.alias) }
             AlertDialog(
                 onDismissRequest = { showRename = false },
+                containerColor = MaterialTheme.colorScheme.surfaceVariant,
                 title = { Text("Rename contact") },
                 text = {
                     OutlinedTextField(
                         value = newAlias,
                         onValueChange = { newAlias = it },
                         singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
                     )
                 },
                 confirmButton = {
@@ -508,56 +585,49 @@ private fun ChatScreen(state: UiState, viewModel: MessengerViewModel) {
                 },
             )
         }
+
         LazyColumn(
             state = listState,
             modifier = Modifier.weight(1f).fillMaxWidth(),
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             items(messages) { message ->
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = if (message.mine) Arrangement.End else Arrangement.Start,
-                ) {
-                    val bubble = Modifier
-                        .background(
-                            if (message.mine) Color(0xFF2B2250) else Color(0xFF1A2029),
-                            RoundedCornerShape(12.dp),
-                        )
-                        .padding(horizontal = 12.dp, vertical = 8.dp)
-                    // Tri-state tick: a failed send must not render as the
-                    // single ✓ of "sent, waiting for ack".
-                    val tick = if (state.failedIds.contains(message.id)) " ✗"
-                        else if (message.delivered) " ✓✓" else " ✓"
-                    val age = relTime(message.timestamp)
-                    Text(
-                        if (message.mine) {
-                            "${message.text}  $age$tick"
-                        } else if (age.isEmpty()) {
-                            message.text
-                        } else {
-                            "${message.text}  $age"
-                        },
-                        modifier = bubble,
-                    )
+                val failed = state.failedIds.contains(message.id)
+                val age = relTime(message.timestamp)
+                // Tri-state mark: a failed send must not look like the
+                // single ✓ of "sent, waiting for the acknowledgement".
+                val mark = when {
+                    !message.mine -> ""
+                    failed -> "not delivered"
+                    message.delivered -> "✓✓"
+                    else -> "✓"
                 }
+                MessageBubble(
+                    text = message.text,
+                    mine = message.mine,
+                    meta = listOf(age, mark).filter { it.isNotEmpty() }.joinToString("  "),
+                    failed = failed,
+                )
             }
         }
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            OutlinedTextField(
+        Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp).padding(bottom = 8.dp)) {
+            Composer(
                 value = draft,
-                onValueChange = { draft = it },
-                modifier = Modifier.weight(1f),
-                placeholder = { Text("Message") },
-                singleLine = true,
-            )
-            Spacer(Modifier.width(8.dp))
-            Button(onClick = {
-                if (draft.isNotBlank()) {
+                onValueChange = {
+                    draft = it
+                    viewModel.setDraft(it)
+                },
+                onSend = {
                     viewModel.sendText(draft)
                     draft = ""
-                }
-            }) { Text("Send") }
+                    viewModel.setDraft("")
+                },
+            )
+            if (state.status.isNotEmpty()) {
+                Spacer(Modifier.height(4.dp))
+                Caption(state.status, maxLines = 1)
+            }
         }
-        Text(state.status, color = Color.Gray, fontSize = 11.sp)
     }
 }

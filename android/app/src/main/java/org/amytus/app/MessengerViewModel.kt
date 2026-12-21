@@ -48,6 +48,8 @@ data class UiState(
     val selected: ULong? = null,
     val unread: Map<ULong, Int> = emptyMap(),
     val ttls: Map<ULong, UInt> = emptyMap(),
+    /** Unsent composer text per contact; survives the PIN screen. */
+    val drafts: Map<ULong, String> = emptyMap(),
     val safetyDigits: String = "",
     val safetyVerified: Boolean = false,
     val showSafety: Boolean = false,
@@ -162,8 +164,13 @@ class MessengerViewModel(application: Application) :
 
     fun submitPin(pin: String) {
         when (val result = AppLock.verify(getApplication<Application>(), pin)) {
-            is PinResult.Ok ->
+            is PinResult.Ok -> {
                 _state.update { it.copy(appLocked = false, lockNotice = "") }
+                // The conversations are on screen again: in-app alerts take
+                // over from the notification (see MainActivity.onStart).
+                Notifications.appVisible = true
+                Notifications.clearMessages(getApplication<Application>())
+            }
             is PinResult.Wrong ->
                 _state.update { it.copy(lockNotice = "Wrong PIN") }
             is PinResult.Throttled ->
@@ -224,11 +231,21 @@ class MessengerViewModel(application: Application) :
             .onFailure { e -> _state.update { it.copy(status = "add failed: ${e.message}") } }
     }
 
+    /** Stores the composer text of the open conversation. */
+    fun setDraft(text: String) {
+        _state.update { s ->
+            val id = s.selected ?: return@update s
+            s.copy(drafts = if (text.isEmpty()) s.drafts - id else s.drafts + (id to text))
+        }
+    }
+
     fun sendText(text: String) {
+        if (text.isBlank()) return
         val id = _state.value.selected ?: return
         runCatching { messenger?.sendText(id, text) }
             .onSuccess { messageId ->
                 append(id, mine = true, text = text, messageId = messageId.orEmpty())
+                _state.update { it.copy(drafts = it.drafts - id) }
             }
             .onFailure { e -> _state.update { it.copy(status = "send failed: ${e.message}") } }
     }
@@ -347,6 +364,7 @@ class MessengerViewModel(application: Application) :
                 messages = s.messages - contactId,
                 unread = s.unread - contactId,
                 ttls = s.ttls - contactId,
+                drafts = s.drafts - contactId,
                 selected = if (s.selected == contactId) null else s.selected,
             )
         }
