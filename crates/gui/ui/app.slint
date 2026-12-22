@@ -137,6 +137,9 @@ component DialogCard inherits Rectangle {
 
 export component MainWindow inherits Window {
     title: "amytus";
+    // Title-bar and taskbar icon. The executable's own icon (what Explorer
+    // shows) is embedded by build.rs.
+    icon: @image-url("../assets/amytus.svg");
     preferred-width: 1280px;
     preferred-height: 800px;
     background: Theme.background;

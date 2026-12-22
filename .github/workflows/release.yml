@@ -128,6 +128,11 @@ jobs:
           BIN="target/release"
           if [ -n "${{ matrix.target }}" ]; then BIN="target/${{ matrix.target }}/release"; fi
           cp "$BIN/am-gui${{ matrix.ext }}" "dist/am-gui-${{ matrix.platform }}${{ matrix.ext }}"
+      - name: Check the application icon is embedded (Windows cross build)
+        # build.rs only warns when windres is missing; fail here instead of
+        # shipping an executable with the generic icon.
+        if: matrix.target == 'x86_64-pc-windows-gnu'
+        run: x86_64-w64-mingw32-objdump -h dist/*.exe | grep '\.rsrc'
       - name: List DLL imports (Windows cross build)
         # Informational: a mingw build that needs libgcc/libwinpthread DLLs
         # at run time would show them here instead of failing on a user's PC.
