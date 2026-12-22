@@ -32,6 +32,43 @@ Generated from a `vodozemac` `Account` plus one ML-KEM keypair:
 - `PQK` — ML-KEM-768 encapsulation key (1184 B), **signed by `IK_ed`**.
 - Bundle format version byte (out-of-band only, never on the wire).
 
+The bundle's own signature, by `IK_ed`, covers its version byte, `IK_curve`,
+`FK` and `PQK`. It knows nothing about the mixnet address.
+
+What users exchange is the **contact card**, version 2: the bundle plus the
+address, under a second signature:
+
+```
+version = 2 (1) ‖ bundle (BUNDLE_LEN) ‖ addr_len (2, u16 BE) ‖ address (UTF-8) ‖ card_sig (64)
+```
+
+`card_sig` is an Ed25519 signature by the bundle's `IK_ed` over
+`"am-v2/contact-card" ‖ every card byte before card_sig`: the card version,
+the whole bundle, the address length and the address. The bundle format and
+its version byte are unchanged.
+
+The parser verifies both signatures before returning anything. It rejects
+inconsistent lengths, trailing bytes, an empty address and invalid UTF-8.
+Version 1 cards (`1 ‖ bundle ‖ address`, used by v0.1.0) left the address
+unsigned, so it could be replaced in transit; they are rejected with an
+error asking for a new card. There is no fallback to version 1, which would
+be a downgrade.
+
+Adding a card whose `IK_curve` belongs to an existing contact:
+
+- a different `IK_ed` is already stored: rejected, nothing is changed. The
+  contact has to be deleted before that identity can be accepted;
+- the same `IK_ed` is stored: card and address are updated, the verified
+  flag is kept;
+- no `IK_ed` is stored: accepted, and the verified flag is cleared.
+
+On load, a stored card that is not a valid version 2 card is dropped; the
+contact, its session and its history are kept. An address saved from a
+version 1 card was never authenticated, so cards should be exchanged again.
+
+Declared limit: a card carries no freshness. An old but genuine card can be
+replayed and restores an earlier address of that same contact.
+
 Total ≈ 1.4 KiB, shared as base64 text (too dense for a usable QR code).
 Safety numbers are derived from both parties' `IK_ed ‖ IK_curve` (§5b) and
 verified out-of-band by the users.
@@ -186,7 +223,7 @@ unchanged.
   parse as init record. Bounded cost in a
   1:1 messenger; the wire stays metadata-free.
 - The wire parser and the init-record parser are the two mandatory
-  `cargo-fuzz` targets.
+  `cargo-fuzz` targets; the contact-card parser (§2) has one as well.
 - **Inner app-message kinds** (first plaintext byte INSIDE the sealed
   record — never on the wire). Registry:
 
@@ -266,7 +303,15 @@ key, and A and B would then compare *equal* digits. With Curve25519
 bound, that yields mismatching digits instead. On the card side the
 bundle signature binds Curve25519 and the ML-KEM key under Ed, so a
 matching number also authenticates the PQ key. The user-set verified flag
-resets whenever a re-handshake carries a different Ed identity.
+resets whenever a re-handshake carries a different Ed identity; a card with
+a different Ed identity is rejected instead (§2).
+
+**The safety number authenticates identities, not the mixnet address.**
+Matching digits say nothing about where records are delivered. The address
+in a card is authenticated by the card signature (§2), under the card's own
+`IK_ed`; whether that key belongs to the right person is what comparing the
+digits establishes. Addresses received later, in the INTRO or an ADDRESS
+announcement (§5), are authenticated by the Olm session that carries them.
 
 ## 6. Verification plan
 
@@ -281,8 +326,8 @@ resets whenever a re-handshake carries a different Ed identity.
 3. **Property tests**: FS preserved through the wrap (compromise of current
    Olm state ⇏ decrypt of prior records); out-of-order delivery; replayed
    init records must not create duplicate sessions.
-4. **Fuzzing**: wire parser + init-record parser — no panics/OOM on
-   arbitrary input, in CI.
+4. **Fuzzing**: wire parser + init-record parser + contact-card parser — no
+   panics/OOM on arbitrary input, in CI.
 5. **Zeroization** (enforced by code review; there is no automated check):
    `SS` is held in `Zeroizing` so every return path wipes it; outer keys,
    the ML-KEM seed and the store key are `ZeroizeOnDrop` wrappers, and the

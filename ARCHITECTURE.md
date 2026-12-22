@@ -157,6 +157,30 @@ was dropped. Contact cards are exchanged as text: at ~1.4 KiB (the ML-KEM
 key alone is 1184 bytes) a card is too dense for a QR code a phone camera
 reads reliably.
 
+### D24 — Contact card v2: the address is signed, with no v1 fallback
+
+The first card format was the self-signed key bundle followed by the
+mixnet address, and the signature did not cover the address. Whoever
+altered a card in transit could substitute the address and relay the
+records: the chat worked and the safety numbers matched, because they bind
+identities, not the address. Separately, adding a card for an existing
+contact overwrote its address and Ed25519 identity without comparing that
+identity or clearing the verified flag. Release v0.1.0 has both problems.
+
+Decision: card v2 adds a second Ed25519 signature, by the bundle's own
+identity key, over the whole card including the address. The bundle format
+is unchanged. A card that brings a different Ed25519 identity for a known
+contact is rejected without changing anything; accepting it requires
+deleting the contact first.
+
+This breaks compatibility on purpose: v0.1.0 and later builds cannot read
+each other's cards. Accepting v1 as a fallback would let an attacker strip
+the signature and present the card as v1, which is the flaw being fixed.
+The cost is that contacts have to exchange cards again; stored contacts,
+sessions and history are kept, but an address saved from a v1 card was
+never authenticated. Declared limit: a card carries no freshness, so an
+old genuine card can restore an earlier address (THREAT_MODEL §5).
+
 ## Field-debugging notes
 
 Two bugs found in real use, both invisible in naive tests:

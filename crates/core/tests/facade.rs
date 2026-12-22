@@ -7,10 +7,12 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use am_core::crypto::bundle::{BUNDLE_LEN, BUNDLE_VERSION, ContactBundle, SIGNATURE_LEN};
 use am_core::messenger::{Messenger, MessengerConfig, MessengerEvents};
 use am_core::transport::nym::NetworkSelection;
 use am_core::transport::{Incoming, MixnetAddress, MixnetTransport, TransportError};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use vodozemac::olm::Account;
 
 struct ChannelTransport {
     address: String,
@@ -1372,4 +1374,294 @@ fn text_burst_across_a_rekey_survives_reordering() {
 
     alice.shutdown();
     bob.shutdown();
+}
+
+/// Contact card version byte (`CARD_VERSION` in `messenger/mod.rs`).
+const CARD_VERSION: u8 = 2;
+/// Card signature domain (`CARD_SIGNING_CONTEXT` in `messenger/mod.rs`).
+const CARD_SIGNING_CONTEXT: &[u8] = b"am-v2/contact-card";
+/// Bundle signature domain (`SIGNING_CONTEXT` in `crypto/bundle.rs`).
+const BUNDLE_SIGNING_CONTEXT: &[u8] = b"am-v1/bundle";
+
+/// Splits a card into its bundle, address and signature (card layout:
+/// `version(1) ‖ bundle(BUNDLE_LEN) ‖ addr_len(2) ‖ address ‖ card_sig(64)`).
+fn decode_card(card: &str) -> (Vec<u8>, String, Vec<u8>) {
+    let bytes = vodozemac::base64_decode(card).expect("card base64");
+    assert_eq!(bytes[0], CARD_VERSION, "card version");
+    let (body, signature) = bytes.split_at(bytes.len() - SIGNATURE_LEN);
+    let (bundle, address) = body[1..].split_at(BUNDLE_LEN);
+    let address = String::from_utf8(address[2..].to_vec()).expect("card address");
+    (bundle.to_vec(), address, signature.to_vec())
+}
+
+/// Every card byte that precedes the signature.
+fn card_body(bundle: &[u8], address: &str) -> Vec<u8> {
+    let mut body = vec![CARD_VERSION];
+    body.extend_from_slice(bundle);
+    let address_len = u16::try_from(address.len()).expect("address length");
+    body.extend_from_slice(&address_len.to_be_bytes());
+    body.extend_from_slice(address.as_bytes());
+    body
+}
+
+/// Appends `signer`'s card signature to `body`, whatever it contains.
+fn sign_card(body: &[u8], signer: &Account) -> Vec<u8> {
+    let signature = signer.sign([CARD_SIGNING_CONTEXT, body].concat());
+    [body, signature.to_bytes().as_slice()].concat()
+}
+
+/// Adds a card and returns the errors it caused. Commands run in order:
+/// once the lookup of a contact that cannot exist is answered, the card has
+/// been fully processed.
+fn errors_from_adding(messenger: &Messenger, rec: &Recorder, card: &[u8]) -> Vec<String> {
+    let before = rec.errors.lock().expect("lock").len();
+    messenger
+        .add_contact(vodozemac::base64_encode(card), "bob".to_owned())
+        .expect("add");
+    messenger.get_safety_number(u64::MAX).expect("barrier");
+    wait_until("the card was processed", || {
+        let errors = rec.errors.lock().expect("lock");
+        errors[before..].iter().any(|e| e == "unknown contact")
+    });
+    let mut errors = rec.errors.lock().expect("lock")[before..].to_vec();
+    errors.retain(|e| e != "unknown contact");
+    errors
+}
+
+/// Takes over a genuine bundle: every key but the Ed25519 identity stays,
+/// and `signer` signs the result under its own identity. Offsets follow
+/// `ContactBundle::to_bytes`: `version(1) ‖ ed25519(32) ‖ curve25519(32) ‖
+/// fallback(32) ‖ pq_key ‖ signature(64)`.
+fn resign_bundle(genuine: &[u8], signer: &Account) -> Vec<u8> {
+    let mut bundle = genuine.to_vec();
+    bundle[1..33].copy_from_slice(signer.ed25519_key().as_bytes());
+
+    let mut signed = BUNDLE_SIGNING_CONTEXT.to_vec();
+    signed.push(BUNDLE_VERSION);
+    signed.extend_from_slice(&bundle[33..BUNDLE_LEN - SIGNATURE_LEN]);
+    let signature = signer.sign(&signed);
+    bundle[BUNDLE_LEN - SIGNATURE_LEN..].copy_from_slice(&signature.to_bytes());
+    bundle
+}
+
+/// The address in a contact card must be authenticated: whoever relays
+/// Bob's card can otherwise swap it without holding any key, and receive
+/// everything Alice sends him.
+#[test]
+fn card_with_a_substituted_address_is_rejected() {
+    let tmp_a = TempDb::new("swapped-address-alice");
+    let tmp_b = TempDb::new("swapped-address-bob");
+    let rec_a = Arc::new(Recorder::default());
+    let rec_b = Arc::new(Recorder::default());
+    let alice =
+        Messenger::start_with_transport(config(&tmp_a), rec_a.clone(), lone_transport("mem:a"))
+            .expect("alice");
+    let bob =
+        Messenger::start_with_transport(config(&tmp_b), rec_b.clone(), lone_transport("mem:b"))
+            .expect("bob");
+    wait_until("both ready", || {
+        rec_a.ready.lock().expect("lock").is_some() && rec_b.ready.lock().expect("lock").is_some()
+    });
+
+    let bob_card = rec_b.ready.lock().expect("lock").clone().expect("card");
+    let (bundle, address, signature) = decode_card(&bob_card);
+    assert_eq!(address, "mem:b", "the genuine card carries bob's address");
+    let swapped = [card_body(&bundle, "mem:m"), signature].concat();
+
+    let errors = errors_from_adding(&alice, &rec_a, &swapped);
+    let contacts = rec_a.contacts.lock().expect("lock").clone();
+    assert!(
+        contacts.is_empty(),
+        "a card with a substituted address must not create a contact: {contacts:?}"
+    );
+    assert_eq!(errors, ["contact card failed verification"]);
+
+    alice.shutdown();
+    bob.shutdown();
+}
+
+/// A card is matched to an existing contact by its Curve25519 identity,
+/// which is public. One that carries Bob's but is signed by another Ed25519
+/// identity must not touch the contact Alice verified.
+#[test]
+fn card_signed_by_another_identity_cannot_replace_a_verified_contact() {
+    let (mut transport_a, transport_b) = transport_pair();
+    // Mallory's address is reachable from alice; the test holds its inbox.
+    let (tx_m, rx_m) = unbounded_channel();
+    transport_a.routes.insert("mem:m".to_owned(), tx_m);
+    let (alice, bob, rec_a, rec_b, bob_id, _ta, _tb) =
+        start_pair("foreign-signer", transport_a, transport_b);
+
+    let m1 = alice.send_text(bob_id, "m1".to_owned()).expect("send m1");
+    wait_until("m1 delivered", || is_delivered(&rec_a, &m1));
+    alice.set_verified(bob_id, true).expect("verify");
+    wait_until("bob verified", || {
+        !rec_a.safety.lock().expect("lock").is_empty()
+    });
+    let (_, digits, verified, _) = rec_a.safety.lock().expect("lock")[0].clone();
+    assert!(verified, "bob starts out verified");
+    let errors = rec_a.errors.lock().expect("lock").clone();
+    assert!(errors.is_empty(), "errors before the attack: {errors:?}");
+
+    // ── Attack: bob's Curve25519 identity under mallory's signature ─────
+    let bob_card = rec_b.ready.lock().expect("lock").clone().expect("card");
+    let (genuine, _, _) = decode_card(&bob_card);
+    let mallory = Account::new();
+    let forged = resign_bundle(&genuine, &mallory);
+    assert!(
+        ContactBundle::from_bytes(&forged).is_ok(),
+        "the forged bundle must be valid in itself, so only the identity is wrong"
+    );
+    // The card is signed by mallory in full as well.
+    let forged_card = sign_card(&card_body(&forged, "mem:m"), &mallory);
+    alice
+        .add_contact(vodozemac::base64_encode(&forged_card), "bob".to_owned())
+        .expect("add");
+
+    // Commands run in order: the answer to this request reflects the state
+    // after the card was processed.
+    alice.get_safety_number(bob_id).expect("request");
+    wait_until("safety number after the forged card", || {
+        rec_a.safety.lock().expect("lock").len() >= 2
+    });
+    let (_, digits_after, verified_after, _) = rec_a.safety.lock().expect("lock")[1].clone();
+    assert_eq!(
+        (digits_after, verified_after),
+        (digits, true),
+        "(safety number, verified) must survive the forged card"
+    );
+    let errors = rec_a.errors.lock().expect("lock").clone();
+    assert_eq!(
+        errors.len(),
+        1,
+        "the rejection must be reported, once: {errors:?}"
+    );
+    assert!(
+        errors[0].contains("signed by a different identity"),
+        "rejected for the identity, not for a signature: {errors:?}"
+    );
+
+    alice.send_text(bob_id, "m2".to_owned()).expect("send m2");
+    wait_until("m2 still reaches bob", || count_of(&rec_b, "m2") == 1);
+    assert!(rx_m.is_empty(), "nothing may be sent to mallory's address");
+
+    alice.shutdown();
+    bob.shutdown();
+}
+
+/// Bob's own card with a new address updates the contact and keeps it
+/// verified. Bob has no route to Alice after moving, so his in-band address
+/// announcement cannot be what told her.
+#[test]
+fn genuine_card_with_a_new_address_updates_a_verified_contact() {
+    let (mut transport_a, transport_b) = transport_pair();
+    let moved_transport = lone_transport("mem:b2");
+    transport_a
+        .routes
+        .insert("mem:b2".to_owned(), moved_transport._keepalive.clone());
+    let (alice, bob, rec_a, rec_b, bob_id, _ta, tmp_b) =
+        start_pair("moved-card", transport_a, transport_b);
+
+    let m1 = alice.send_text(bob_id, "m1".to_owned()).expect("send m1");
+    wait_until("m1 delivered", || is_delivered(&rec_a, &m1));
+    alice.set_verified(bob_id, true).expect("verify");
+    wait_until("bob verified", || {
+        !rec_a.safety.lock().expect("lock").is_empty()
+    });
+    let (_, digits, verified, _) = rec_a.safety.lock().expect("lock")[0].clone();
+    assert!(verified, "bob starts out verified");
+
+    // Bob moves: same profile, new address.
+    bob.set_persistence(true).expect("bob persist");
+    wait_until("bob persistence on", || {
+        *rec_b.persist.lock().expect("lock") == Some(true)
+    });
+    bob.shutdown();
+    let rec_b2 = Arc::new(Recorder::default());
+    let bob2 = Messenger::start_with_transport(config(&tmp_b), rec_b2.clone(), moved_transport)
+        .expect("bob restart");
+    wait_until("bob2 ready", || {
+        rec_b2.ready.lock().expect("lock").is_some()
+    });
+    let new_card = rec_b2.ready.lock().expect("lock").clone().expect("card");
+    assert_eq!(decode_card(&new_card).1, "mem:b2");
+
+    alice.add_contact(new_card, "bob".to_owned()).expect("add");
+    alice.get_safety_number(bob_id).expect("request");
+    wait_until("safety number after the new card", || {
+        rec_a.safety.lock().expect("lock").len() >= 2
+    });
+    let (_, digits_after, verified_after, _) = rec_a.safety.lock().expect("lock")[1].clone();
+    assert_eq!((digits_after, verified_after), (digits, true));
+
+    alice.send_text(bob_id, "m2".to_owned()).expect("send m2");
+    wait_until("m2 reaches bob's new address", || {
+        count_of(&rec_b2, "m2") == 1
+    });
+    let errors = rec_a.errors.lock().expect("lock").clone();
+    assert!(errors.is_empty(), "alice errors: {errors:?}");
+
+    alice.shutdown();
+    bob2.shutdown();
+}
+
+/// Cards from v0.1.0 (`1 ‖ bundle ‖ address`) and structurally broken ones
+/// are rejected. The broken ones are correctly signed wherever the defect
+/// allows it, so it is the structure checks that must catch them.
+#[test]
+fn old_and_malformed_cards_are_rejected() {
+    let tmp = TempDb::new("bad-cards");
+    let rec = Arc::new(Recorder::default());
+    let alice = Messenger::start_with_transport(config(&tmp), rec.clone(), lone_transport("mem:a"))
+        .expect("alice");
+    wait_until("ready", || rec.ready.lock().expect("lock").is_some());
+    let own_card = rec.ready.lock().expect("lock").clone().expect("card");
+    let (own_bundle, _, _) = decode_card(&own_card);
+    let signer = Account::new();
+    let bundle = resign_bundle(&own_bundle, &signer);
+
+    let v1 = [&[1u8][..], &bundle, b"mem:b"].concat();
+    let errors = errors_from_adding(&alice, &rec, &v1);
+    assert_eq!(errors.len(), 1, "v1 card: {errors:?}");
+    assert!(
+        errors[0].contains("old format") && errors[0].contains("ask your contact for a new one"),
+        "v1 card: {errors:?}"
+    );
+
+    let body = card_body(&bundle, "mem:b");
+    let good = sign_card(&body, &signer);
+    let with_address_len = |len: u16| {
+        let mut body = body.clone();
+        body[1 + BUNDLE_LEN..3 + BUNDLE_LEN].copy_from_slice(&len.to_be_bytes());
+        sign_card(&body, &signer)
+    };
+    let malformed = [
+        ("cut by one byte", good[..good.len() - 1].to_vec()),
+        ("cut inside the bundle", good[..BUNDLE_LEN / 2].to_vec()),
+        (
+            "address cut, then signed",
+            sign_card(&body[..body.len() - 1], &signer),
+        ),
+        ("addr_len too small", with_address_len(4)),
+        ("addr_len too large", with_address_len(6)),
+        ("addr_len at its maximum", with_address_len(u16::MAX)),
+        ("byte after the signature", [&good[..], &[0]].concat()),
+        (
+            "byte after the address, then signed",
+            sign_card(&[&body[..], &[0]].concat(), &signer),
+        ),
+        ("empty address", sign_card(&card_body(&bundle, ""), &signer)),
+    ];
+    for (what, card) in &malformed {
+        let errors = errors_from_adding(&alice, &rec, card);
+        assert_eq!(errors, ["invalid contact card"], "{what}");
+    }
+    assert!(rec.contacts.lock().expect("lock").is_empty());
+
+    // Control: the card all of them derive from is a valid one.
+    let errors = errors_from_adding(&alice, &rec, &good);
+    assert!(errors.is_empty(), "valid card: {errors:?}");
+    assert_eq!(rec.contacts.lock().expect("lock").len(), 1);
+
+    alice.shutdown();
 }

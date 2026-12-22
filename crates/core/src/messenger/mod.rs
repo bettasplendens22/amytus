@@ -12,7 +12,8 @@
 //!   never via polled futures.
 //!
 //! Contact cards extend the crypto bundle (PROTOCOL.md §2) with the mixnet
-//! address. The first message carries a slim intro INSIDE the E2E plaintext
+//! address, under a signature by the bundle's Ed25519 identity. The first
+//! message carries a slim intro INSIDE the E2E plaintext
 //! (reply address + Ed25519 identity) — the full card does not fit in the
 //! init record's inner budget, and the responder does not need it: the
 //! initiator's Curve25519 identity is already authenticated by Olm's 3DH.
@@ -44,9 +45,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use vodozemac::Ed25519Signature;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::crypto::bundle::{BUNDLE_LEN, ContactBundle, MLKEM768_PUBLIC_KEY_LEN};
+use crate::crypto::bundle::{BUNDLE_LEN, ContactBundle, MLKEM768_PUBLIC_KEY_LEN, SIGNATURE_LEN};
 use crate::crypto::handshake;
 use crate::crypto::identity::Identity;
 use crate::crypto::session::{EstablishedSession, OpenedUnder, initiates_epoch};
@@ -85,7 +87,12 @@ const MAX_FIRST_TEXT_BYTES: usize = 400;
 /// messenger sees in a profile's lifetime.
 const SEEN_INITS_CAP: usize = 512;
 
-const CARD_VERSION: u8 = 1;
+/// Contact card format version (out-of-band only; never on the wire).
+const CARD_VERSION: u8 = 2;
+/// The first card format, which left the address unsigned. Recognized only
+/// to reject it with a useful error; accepting it would be a downgrade.
+const CARD_VERSION_1: u8 = 1;
+const CARD_SIGNING_CONTEXT: &[u8] = b"am-v2/contact-card";
 // Inner app-message kinds (PROTOCOL.md §5 registry). Unknown kinds are
 // dropped SILENTLY — mixed-version chats degrade instead of erroring.
 const APP_KIND_TEXT: u8 = 0; // id-less text; decoded, never sent
@@ -349,44 +356,102 @@ fn nym_storage_dir(storage_path: &std::path::Path) -> PathBuf {
         .join("nym-keys")
 }
 
-/// A contact card: crypto bundle + mixnet address, shared out-of-band.
+/// Why a contact card was rejected.
+#[derive(Debug, PartialEq, Eq)]
+enum CardError {
+    /// Not a card, or one that is structurally invalid.
+    Malformed,
+    /// A version 1 card, whose address is not authenticated.
+    OldVersion,
+    /// The bundle or one of the two signatures failed verification.
+    Verification,
+}
+
+impl fmt::Display for CardError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Malformed => f.write_str("invalid contact card"),
+            Self::OldVersion => {
+                f.write_str("this contact card uses an old format — ask your contact for a new one")
+            }
+            Self::Verification => f.write_str("contact card failed verification"),
+        }
+    }
+}
+
+/// A parsed, signature-verified contact card (PROTOCOL.md §2): crypto
+/// bundle + mixnet address, shared out-of-band. Layout:
+/// `version(1) ‖ bundle ‖ addr_len(2, BE) ‖ address ‖ card_sig(64)`.
 struct ContactCard {
-    bundle_bytes: Vec<u8>,
+    /// The serialized card, exactly as verified.
+    bytes: Vec<u8>,
+    bundle: ContactBundle,
     address: String,
 }
 
+/// What `card_sig` covers, given every card byte that precedes it.
+fn card_signed_message(signed: &[u8]) -> Vec<u8> {
+    [CARD_SIGNING_CONTEXT, signed].concat()
+}
+
 impl ContactCard {
-    fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(1 + self.bundle_bytes.len() + self.address.len());
+    /// Serializes and signs our own card. `None` if the address is empty or
+    /// too long for its length field.
+    fn issue(identity: &Identity, bundle: &ContactBundle, address: &str) -> Option<Vec<u8>> {
+        let address_len = u16::try_from(address.len()).ok().filter(|len| *len > 0)?;
+        let mut out = Vec::with_capacity(1 + BUNDLE_LEN + 2 + address.len() + SIGNATURE_LEN);
         out.push(CARD_VERSION);
-        out.extend_from_slice(&self.bundle_bytes);
-        out.extend_from_slice(self.address.as_bytes());
-        out
+        out.extend_from_slice(&bundle.to_bytes());
+        out.extend_from_slice(&address_len.to_be_bytes());
+        out.extend_from_slice(address.as_bytes());
+        let signature = identity.sign(&card_signed_message(&out));
+        out.extend_from_slice(&signature.to_bytes());
+        Some(out)
     }
 
-    fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() <= 1 + BUNDLE_LEN || bytes[0] != CARD_VERSION {
-            return None;
+    /// Parses a card and verifies both its signatures. Never panics on
+    /// arbitrary input (fuzzed).
+    fn from_bytes(bytes: &[u8]) -> Result<Self, CardError> {
+        match bytes.first() {
+            Some(&CARD_VERSION) => {}
+            Some(&CARD_VERSION_1) => return Err(CardError::OldVersion),
+            _ => return Err(CardError::Malformed),
         }
-        let bundle_bytes = bytes[1..=BUNDLE_LEN].to_vec();
-        let address = String::from_utf8(bytes[1 + BUNDLE_LEN..].to_vec()).ok()?;
-        Some(Self {
-            bundle_bytes,
+        let (signed, signature) = bytes
+            .split_last_chunk::<SIGNATURE_LEN>()
+            .ok_or(CardError::Malformed)?;
+
+        let mut cursor = Cursor::new(signed);
+        cursor.take_bytes(1).ok_or(CardError::Malformed)?; // version, checked above
+        let bundle_bytes = cursor.take_bytes(BUNDLE_LEN).ok_or(CardError::Malformed)?;
+        let address_len = cursor.take_u16().ok_or(CardError::Malformed)?;
+        let address = cursor
+            .take_bytes(usize::from(address_len))
+            .ok_or(CardError::Malformed)?;
+        if address.is_empty() || !cursor.rest().is_empty() {
+            return Err(CardError::Malformed);
+        }
+        let address = String::from_utf8(address.to_vec()).map_err(|_| CardError::Malformed)?;
+
+        let bundle =
+            ContactBundle::from_bytes(bundle_bytes).map_err(|_| CardError::Verification)?;
+        let signature =
+            Ed25519Signature::from_slice(signature).map_err(|_| CardError::Verification)?;
+        bundle
+            .identity_ed25519
+            .verify(&card_signed_message(signed), &signature)
+            .map_err(|_| CardError::Verification)?;
+
+        Ok(Self {
+            bytes: bytes.to_vec(),
+            bundle,
             address,
         })
     }
 
-    fn to_base64(&self) -> String {
-        vodozemac::base64_encode(self.to_bytes())
-    }
-
-    fn from_base64(card: &str) -> Option<Self> {
-        let bytes = vodozemac::base64_decode(card).ok()?;
+    fn from_base64(card: &str) -> Result<Self, CardError> {
+        let bytes = vodozemac::base64_decode(card).map_err(|_| CardError::Malformed)?;
         Self::from_bytes(&bytes)
-    }
-
-    fn parse_bundle(&self) -> Option<ContactBundle> {
-        ContactBundle::from_bytes(&self.bundle_bytes).ok()
     }
 }
 
@@ -935,19 +1000,20 @@ impl<T: MixnetTransport> Engine<T> {
     }
 
     async fn run(mut self, mut receiver: UnboundedReceiver<Command>) {
-        match self.identity.bundle() {
-            Ok(bundle) => {
-                let card = ContactCard {
-                    bundle_bytes: bundle.to_bytes().to_vec(),
-                    address: self.transport.local_address().as_str().to_owned(),
-                };
-                self.events.on_ready(card.to_base64());
-            }
+        let bundle = match self.identity.bundle() {
+            Ok(bundle) => bundle,
             Err(e) => {
                 self.events.on_error(format!("bundle issuance failed: {e}"));
                 return;
             }
-        }
+        };
+        let address = self.transport.local_address();
+        let Some(card) = ContactCard::issue(&self.identity, &bundle, address.as_str()) else {
+            self.events
+                .on_error("contact card issuance failed: unusable mixnet address".to_owned());
+            return;
+        };
+        self.events.on_ready(vodozemac::base64_encode(card));
         // Replay known contacts and (if persisted) their history so a fresh
         // embedder UI can rebuild its state.
         for contact in &self.contacts {
@@ -1363,25 +1429,40 @@ impl<T: MixnetTransport> Engine<T> {
     }
 
     fn handle_add_contact(&mut self, card_base64: &str, alias: String) {
-        let Some(card) = ContactCard::from_base64(card_base64) else {
-            self.events.on_error("invalid contact card".to_owned());
-            return;
-        };
-        let Some(bundle) = card.parse_bundle() else {
-            self.events
-                .on_error("contact card failed verification".to_owned());
-            return;
+        let card = match ContactCard::from_base64(card_base64) {
+            Ok(card) => card,
+            Err(e) => {
+                self.events.on_error(e.to_string());
+                return;
+            }
         };
 
-        let curve_identity = bundle.identity_curve25519.to_bytes();
+        let curve_identity = card.bundle.identity_curve25519.to_bytes();
+        let ed_identity = *card.bundle.identity_ed25519.as_bytes();
         if let Some(existing) = self
             .contacts
             .iter_mut()
             .find(|c| c.curve_identity == curve_identity)
         {
-            existing.full_card = Some(card.to_bytes());
-            existing.address = card.address.clone();
-            existing.ed_identity = Some(*bundle.identity_ed25519.as_bytes());
+            match existing.ed_identity {
+                // The Curve25519 key is public: anyone can put it in a card
+                // signed by their own identity. Nothing is touched.
+                Some(stored) if stored != ed_identity => {
+                    self.events.on_error(
+                        "this card is signed by a different identity than the one stored for \
+                         this contact — delete the contact first to accept it"
+                            .to_owned(),
+                    );
+                    return;
+                }
+                Some(_) => {}
+                // The safety number now covers an identity the user has not
+                // compared yet.
+                None => existing.verified = false,
+            }
+            existing.full_card = Some(card.bytes);
+            existing.address = card.address;
+            existing.ed_identity = Some(ed_identity);
             let (id, alias) = (existing.id, existing.alias.clone());
             if let Err(e) = self.persist_state() {
                 self.events
@@ -1396,10 +1477,10 @@ impl<T: MixnetTransport> Engine<T> {
         self.contacts.push(ContactState {
             id,
             alias: alias.clone(),
-            address: card.address.clone(),
+            address: card.address,
             curve_identity,
-            ed_identity: Some(*bundle.identity_ed25519.as_bytes()),
-            full_card: Some(card.to_bytes()),
+            ed_identity: Some(ed_identity),
+            full_card: Some(card.bytes),
             session: None,
             verified: false,
             ttl_seconds: 0,
@@ -1499,16 +1580,14 @@ impl<T: MixnetTransport> Engine<T> {
                 self.fail_send(contact_id, &id, context.to_owned());
                 return;
             };
-            let Some(bundle) =
-                ContactCard::from_bytes(full_card).and_then(|card| card.parse_bundle())
-            else {
+            let Ok(card) = ContactCard::from_bytes(full_card) else {
                 let context = "stored contact card is corrupt";
                 self.fail_send(contact_id, &id, context.to_owned());
                 return;
             };
             let own_address = self.transport.local_address().as_str().to_owned();
             let payload = encode_intro(&own_address, &self.identity.ed25519_identity(), text);
-            match handshake::initiate(&mut self.identity, &bundle, &payload) {
+            match handshake::initiate(&mut self.identity, &card.bundle, &payload) {
                 Ok((session, record)) => {
                     self.contacts[index].session = Some(session);
                     self.contacts[index].reset_rekey();
@@ -2500,6 +2579,9 @@ impl<T: MixnetTransport> Engine<T> {
                         .ok_or(StorageError::Corrupt)?
                         .to_vec(),
                 )
+                // A card in the old format (or otherwise invalid) is
+                // dropped; the contact, session and history stay.
+                .filter(|card| ContactCard::from_bytes(card).is_ok())
             } else {
                 None
             };
@@ -2903,6 +2985,13 @@ pub fn fuzz_decode_app_message(payload: &[u8]) {
     let _ = decode_app_message(payload);
 }
 
+/// Fuzzing entry point: parses one serialized contact card and discards the
+/// result.
+#[doc(hidden)]
+pub fn fuzz_parse_contact_card(card: &[u8]) {
+    let _ = ContactCard::from_bytes(card);
+}
+
 fn default_alias(curve_identity: &[u8; IDENTITY_LEN]) -> String {
     format!(
         "contact-{:02x}{:02x}{:02x}{:02x}",
@@ -2913,6 +3002,8 @@ fn default_alias(curve_identity: &[u8; IDENTITY_LEN]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transport::{ReplyTag, TransportError};
+    use std::sync::Mutex;
 
     #[test]
     fn address_update_round_trips() {
@@ -3204,5 +3295,309 @@ mod tests {
             assert!(store.get(KEY_CONTACTS).expect("get").is_none());
         }
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// Appends a valid `card_sig` by `identity` to arbitrary card bytes.
+    fn sign_card(identity: &Identity, mut body: Vec<u8>) -> Vec<u8> {
+        let signature = identity.sign(&card_signed_message(&body));
+        body.extend_from_slice(&signature.to_bytes());
+        body
+    }
+
+    /// The card `identity` hands out when reachable at `address`.
+    fn card_of(identity: &mut Identity, address: &str) -> Vec<u8> {
+        let bundle = identity.bundle().expect("bundle");
+        ContactCard::issue(identity, &bundle, address).expect("card")
+    }
+
+    /// A version 1 card: `1 ‖ bundle ‖ address`.
+    fn v1_card_of(identity: &mut Identity, address: &str) -> Vec<u8> {
+        let mut card = vec![CARD_VERSION_1];
+        card.extend_from_slice(&identity.bundle().expect("bundle").to_bytes());
+        card.extend_from_slice(address.as_bytes());
+        card
+    }
+
+    fn card_error(card: &[u8]) -> Option<CardError> {
+        ContactCard::from_bytes(card).err()
+    }
+
+    #[test]
+    fn contact_card_round_trips() {
+        let mut id = Identity::generate().expect("generate");
+        let bytes = card_of(&mut id, "mem:addr");
+        assert_eq!(bytes.len(), 1 + BUNDLE_LEN + 2 + 8 + SIGNATURE_LEN);
+
+        let card = ContactCard::from_base64(&vodozemac::base64_encode(&bytes)).expect("parse");
+        assert_eq!(card.address, "mem:addr");
+        assert_eq!(
+            card.bundle.identity_ed25519.as_bytes(),
+            &id.ed25519_identity()
+        );
+        assert_eq!(card.bytes, bytes);
+    }
+
+    #[test]
+    fn card_issuance_needs_an_address_that_fits() {
+        let mut id = Identity::generate().expect("generate");
+        let bundle = id.bundle().expect("bundle");
+        assert!(ContactCard::issue(&id, &bundle, "").is_none());
+        let longest = "a".repeat(usize::from(u16::MAX));
+        let card = ContactCard::issue(&id, &bundle, &longest).expect("fits");
+        assert_eq!(card_error(&card), None);
+        assert!(ContactCard::issue(&id, &bundle, &format!("{longest}a")).is_none());
+    }
+
+    #[test]
+    fn card_versions_other_than_the_current_one_are_rejected() {
+        let mut id = Identity::generate().expect("generate");
+        let v1 = v1_card_of(&mut id, "mem:addr");
+        assert_eq!(card_error(&v1), Some(CardError::OldVersion));
+
+        // Signed over the unknown version byte, so only the version is wrong.
+        let bundle = id.bundle().expect("bundle").to_bytes();
+        let mut body = vec![CARD_VERSION + 1];
+        body.extend_from_slice(&bundle);
+        body.extend_from_slice(&[0, 1, b'a']);
+        assert_eq!(
+            card_error(&sign_card(&id, body)),
+            Some(CardError::Malformed)
+        );
+        assert_eq!(card_error(&[]), Some(CardError::Malformed));
+    }
+
+    #[test]
+    fn structurally_invalid_cards_are_rejected_even_when_signed() {
+        let mut id = Identity::generate().expect("generate");
+        let bundle = id.bundle().expect("bundle").to_bytes();
+        let cases: [(&str, u16, &[u8]); 7] = [
+            ("empty address", 0, b""),
+            ("length too small", 3, b"addr"),
+            ("length zero with an address", 0, b"addr"),
+            ("length too large", 5, b"addr"),
+            ("largest length", u16::MAX, b"addr"),
+            ("trailing byte", 4, b"addr\0"),
+            ("invalid UTF-8", 4, b"add\xFF"),
+        ];
+        for (what, address_len, tail) in cases {
+            let mut body = vec![CARD_VERSION];
+            body.extend_from_slice(&bundle);
+            body.extend_from_slice(&address_len.to_be_bytes());
+            body.extend_from_slice(tail);
+            let card = sign_card(&id, body);
+            assert_eq!(card_error(&card), Some(CardError::Malformed), "{what}");
+        }
+    }
+
+    #[test]
+    fn tampered_cards_fail_verification() {
+        let mut id = Identity::generate().expect("generate");
+        let card = card_of(&mut id, "mem:addr");
+        let last = card.len() - 1;
+        // Bundle (Curve25519 key), last address byte, card signature.
+        for position in [40, last - SIGNATURE_LEN, last] {
+            let mut tampered = card.clone();
+            tampered[position] ^= 0x01;
+            assert_eq!(
+                card_error(&tampered),
+                Some(CardError::Verification),
+                "byte {position}"
+            );
+        }
+
+        // A signature by anyone but the bundle's own identity.
+        let other = Identity::generate().expect("generate");
+        let body = card[..card.len() - SIGNATURE_LEN].to_vec();
+        assert_eq!(
+            card_error(&sign_card(&other, body)),
+            Some(CardError::Verification)
+        );
+    }
+
+    #[test]
+    fn card_parser_never_panics() {
+        let mut id = Identity::generate().expect("generate");
+        let card = card_of(&mut id, "mem:addr");
+        for len in 0..card.len() {
+            assert!(card_error(&card[..len]).is_some(), "truncated to {len}");
+        }
+        let mut noise = vec![0u8; card.len()];
+        for _ in 0..200 {
+            getrandom::fill(&mut noise).expect("randomness");
+            noise[0] = CARD_VERSION;
+            assert!(card_error(&noise).is_some());
+        }
+    }
+
+    struct NoTransport;
+
+    impl MixnetTransport for NoTransport {
+        fn local_address(&self) -> MixnetAddress {
+            MixnetAddress::from_raw("mem:own".to_owned())
+        }
+        async fn send(&mut self, _: &MixnetAddress, _: Vec<u8>) -> Result<(), TransportError> {
+            Ok(())
+        }
+        async fn reply(&mut self, _: &ReplyTag, _: Vec<u8>) -> Result<(), TransportError> {
+            Ok(())
+        }
+        async fn recv(&mut self) -> Result<Incoming, TransportError> {
+            Err(TransportError::Disconnected)
+        }
+    }
+
+    #[derive(Default)]
+    struct ErrorLog(Mutex<Vec<String>>);
+
+    impl ErrorLog {
+        fn count(&self) -> usize {
+            self.0.lock().expect("lock").len()
+        }
+    }
+
+    impl MessengerEvents for ErrorLog {
+        fn on_ready(&self, _: String) {}
+        fn on_new_contact(&self, _: u64, _: String) {}
+        fn on_message(&self, _: u64, _: String, _: String, _: u64) {}
+        fn on_error(&self, context: String) {
+            self.0.lock().expect("lock").push(context);
+        }
+    }
+
+    /// A store file with persistence switched on, removed on drop.
+    struct TempProfile(PathBuf);
+
+    impl TempProfile {
+        fn new(name: &str) -> Self {
+            let path =
+                std::env::temp_dir().join(format!("am-card-{}-{name}.redb", std::process::id()));
+            let _ = std::fs::remove_file(&path);
+            let profile = Self(path);
+            profile.store().put(KEY_PERSIST, &[1]).expect("put flag");
+            profile
+        }
+
+        fn store(&self) -> EncryptedStore {
+            EncryptedStore::open(&self.0, b"test-passphrase").expect("open")
+        }
+
+        /// Runs the real startup path on whatever the store holds.
+        fn engine(&self, events: &Arc<ErrorLog>) -> Engine<NoTransport> {
+            let nym_dir = self.0.with_extension("nym");
+            Engine::init(self.store(), nym_dir, events.clone(), NoTransport).expect("init")
+        }
+    }
+
+    impl Drop for TempProfile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// Profiles written by v0.1.0 hold version 1 cards. Loading one drops
+    /// the card and nothing else.
+    #[test]
+    fn stored_v1_card_is_dropped_and_the_conversation_kept() {
+        let profile = TempProfile::new("stored-v1");
+        let events = Arc::new(ErrorLog::default());
+        let mut bob = Identity::generate().expect("bob");
+        let mut carol = Identity::generate().expect("carol");
+        let bob_card = card_of(&mut bob, "mem:bob");
+        let carol_card = card_of(&mut carol, "mem:carol");
+        let v1_card = v1_card_of(&mut bob, "mem:bob");
+
+        let (bob_id, session_id, mut bob_session) = {
+            let mut engine = profile.engine(&events);
+            engine.handle_add_contact(&vodozemac::base64_encode(&bob_card), "bob".to_owned());
+            engine.handle_add_contact(&vodozemac::base64_encode(&carol_card), "carol".to_owned());
+
+            let intro = encode_intro("mem:own", &engine.identity.ed25519_identity(), "m1");
+            let bundle = bob.bundle().expect("bundle");
+            let (session, record) =
+                handshake::initiate(&mut engine.identity, &bundle, &intro).expect("initiate");
+            let outcome = handshake::respond(&mut bob, &record).expect("respond");
+
+            let session_id = session.session_id();
+            let contact = &mut engine.contacts[0];
+            contact.session = Some(session);
+            contact.verified = true;
+            contact.full_card = Some(v1_card.clone());
+            let bob_id = contact.id;
+            engine.record_history(
+                bob_id,
+                HistoryEntry {
+                    id: [1u8; MSG_ID_LEN],
+                    mine: true,
+                    delivered: true,
+                    timestamp: 1,
+                    ttl: 0,
+                    kind: HISTORY_KIND_TEXT,
+                    text: "m1".to_owned(),
+                },
+            );
+            engine.persist_state().expect("persist");
+            let blob = engine.store.get(KEY_CONTACTS).expect("get").expect("blob");
+            assert!(
+                blob.windows(v1_card.len()).any(|w| w == v1_card),
+                "the stored profile must really contain the v1 card"
+            );
+            (bob_id, session_id, outcome.session)
+        };
+
+        let mut engine = profile.engine(&events);
+        assert_eq!(engine.contacts.len(), 2);
+        assert_eq!(engine.contacts[1].full_card, Some(carol_card));
+
+        let history = engine.history.get(&bob_id).expect("history");
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].text, "m1");
+
+        let contact = &mut engine.contacts[0];
+        assert_eq!(contact.id, bob_id);
+        assert_eq!(contact.full_card, None, "the v1 card is dropped");
+        assert_eq!(contact.alias, "bob");
+        assert_eq!(contact.address, "mem:bob");
+        assert_eq!(contact.ed_identity, Some(bob.ed25519_identity()));
+        assert!(contact.verified);
+
+        // The restored session still works against bob's side.
+        let session = contact.session.as_mut().expect("session");
+        assert_eq!(session.session_id(), session_id);
+        let record = session.seal_record(b"m2").expect("seal");
+        assert_eq!(bob_session.open_record(&record).expect("open"), b"m2");
+        assert_eq!(events.count(), 0);
+    }
+
+    #[test]
+    fn card_for_a_known_contact_is_checked_against_the_stored_identity() {
+        let profile = TempProfile::new("stored-identity");
+        let events = Arc::new(ErrorLog::default());
+        let mut engine = profile.engine(&events);
+        let mut bob = Identity::generate().expect("bob");
+        let old_card = card_of(&mut bob, "mem:old");
+        let new_card = card_of(&mut bob, "mem:new");
+        engine.handle_add_contact(&vodozemac::base64_encode(&old_card), "bob".to_owned());
+
+        // Another identity on record: rejected, nothing changed or stored.
+        engine.contacts[0].ed_identity = Some([7u8; IDENTITY_LEN]);
+        engine.contacts[0].verified = true;
+        let before = engine.store.get(KEY_CONTACTS).expect("get");
+        engine.handle_add_contact(&vodozemac::base64_encode(&new_card), "bob".to_owned());
+        assert_eq!(events.count(), 1);
+        assert_eq!(engine.contacts.len(), 1);
+        assert_eq!(engine.contacts[0].ed_identity, Some([7u8; IDENTITY_LEN]));
+        assert_eq!(engine.contacts[0].address, "mem:old");
+        assert_eq!(engine.contacts[0].full_card, Some(old_card));
+        assert!(engine.contacts[0].verified);
+        assert_eq!(engine.store.get(KEY_CONTACTS).expect("get"), before);
+
+        // No identity on record: accepted, and no longer verified.
+        engine.contacts[0].ed_identity = None;
+        engine.handle_add_contact(&vodozemac::base64_encode(&new_card), "bob".to_owned());
+        assert_eq!(events.count(), 1);
+        assert_eq!(engine.contacts[0].ed_identity, Some(bob.ed25519_identity()));
+        assert_eq!(engine.contacts[0].address, "mem:new");
+        assert_eq!(engine.contacts[0].full_card, Some(new_card));
+        assert!(!engine.contacts[0].verified);
     }
 }

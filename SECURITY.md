@@ -42,6 +42,30 @@ Additionally: **this software has not been independently audited.** The
 custom post-quantum handshake layer has not had formal review. Please do
 not rely on it for anything sensitive.
 
+## Known issues in released versions
+
+**v0.1.0: the contact card does not authenticate the mixnet address.**
+Fixed by contact card v2 in the release after v0.1.0.
+
+- Someone able to alter a card in transit could replace the address in it,
+  receive the sender's records and forward them. The chat would work and
+  the safety numbers would match, because they cover identities, not the
+  address.
+- A crafted card carrying an existing contact's public Curve25519 key could,
+  if the user added it, redirect that contact and leave it marked as
+  verified.
+- In both cases the attacker could see when and how much the sender wrote
+  to that contact, and could drop delivery. They could not read message
+  content: Olm's key agreement needs the contact's Curve25519 private key.
+  A handshake started from a crafted card would, however, use that card's
+  ML-KEM key, so the post-quantum outer layer would add nothing against
+  whoever crafted it.
+
+Builds with the fix reject v0.1.0 cards, and v0.1.0 cannot read the new
+ones: after updating, exchange cards again. An address saved from an old
+card was never authenticated. The remaining limit is declared in
+[`THREAT_MODEL.md`](THREAT_MODEL.md) §5.
+
 ## Reporting a vulnerability
 
 - Please report vulnerabilities through **GitHub Security Advisories** on

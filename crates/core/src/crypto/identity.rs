@@ -3,6 +3,7 @@
 
 use ml_kem::KeyExport;
 use ml_kem::ml_kem_768::DecapsulationKey;
+use vodozemac::Ed25519Signature;
 use vodozemac::olm::Account;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -98,6 +99,12 @@ impl Identity {
     /// Our Ed25519 identity key bytes (safety-number root of trust).
     pub fn ed25519_identity(&self) -> [u8; IDENTITY_KEY_LEN] {
         *self.account.identity_keys().ed25519.as_bytes()
+    }
+
+    /// Signs `message` with the Ed25519 identity key. Callers prefix a
+    /// domain-separation context.
+    pub(crate) fn sign(&self, message: &[u8]) -> Ed25519Signature {
+        self.account.sign(message)
     }
 
     /// Persists the identity into the encrypted store. The ML-KEM key is
